@@ -4,11 +4,13 @@
         <testsuite name="unit">
             <file>tests/ConnectionFailureTest.php</file>
             <file>tests/CommitConfirmationTest.php</file>
+            <file>tests/ConnectionConfigurationTest.php</file>
         </testsuite>
         <testsuite name="integration">
             <directory>tests</directory>
             <exclude>tests/ConnectionFailureTest.php</exclude>
             <exclude>tests/CommitConfirmationTest.php</exclude>
+            <exclude>tests/ConnectionConfigurationTest.php</exclude>
         </testsuite>
     </testsuites>
     <source><include><directory>src</directory></include></source>

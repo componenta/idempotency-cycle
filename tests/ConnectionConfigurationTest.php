@@ -1,0 +1,170 @@
+<?php
+declare(strict_types=1);
+
+namespace Componenta\Idempotency\Cycle\Tests;
+
+use Componenta\Idempotency\Cycle\Internal\{Connection, TransactionFailure};
+use Componenta\Idempotency\StoreException;
+use Cycle\Database\DatabaseInterface;
+use Cycle\Database\Driver\DriverInterface;
+use Cycle\Database\StatementInterface;
+use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\TestCase;
+
+final class ConnectionConfigurationTest extends TestCase
+{
+    /** @return array<string,int|string> */
+    private static function healthyContext(): array
+    {
+        return [
+            'commit_mode' => 'on',
+            'xid' => '123',
+            'pid' => 42,
+            'version' => 160000,
+            'fsync' => 'on',
+            'full_page_writes' => 'on',
+        ];
+    }
+
+    /** @return iterable<string,array{array<string,mixed>|false,string}> */
+    public static function unsafeContexts(): iterable
+    {
+        $healthy = self::healthyContext();
+        foreach ([
+            'unsupported version' => [['version' => 150099], '16 or newer'],
+            'invalid version' => [['version' => 'invalid'], 'Invalid integer'],
+            'fsync disabled' => [['fsync' => 'off'], 'fsync=on'],
+            'full page writes disabled' => [['full_page_writes' => 'off'], 'full_page_writes=on'],
+            'missing full page writes' => [['full_page_writes' => null], 'full_page_writes=on'],
+            'asynchronous commit' => [['commit_mode' => 'off'], 'durable synchronous commit mode'],
+            'remote write without flush guarantee' => [['commit_mode' => 'remote_write'], 'durable synchronous commit mode'],
+            'invalid backend PID' => [['pid' => 'invalid'], 'Invalid integer'],
+            'missing transaction ID' => [['xid' => null], 'Invalid string'],
+        ] as $name => [$override, $message]) {
+            yield $name => [array_replace($healthy, $override), $message];
+        }
+        yield 'missing context' => [false, 'Invalid string'];
+    }
+
+    /** @param array<string,mixed>|false $context */
+    #[DataProvider('unsafeContexts')]
+    public function testUnsafeContextIsRejectedBeforeOperationAndConfirmedRollbackPermitsReuse(
+        array|false $context,
+        string $message,
+    ): void {
+        $level = 0;
+        $operations = 0;
+        $rollbacks = 0;
+        $driver = $this->createMock(DriverInterface::class);
+        $driver->method('getType')->willReturn('Postgres');
+        $driver->method('isReadonly')->willReturn(false);
+        $driver->method('getTransactionLevel')->willReturnCallback(static function () use (&$level): int {
+            return $level;
+        });
+        $driver->expects(self::exactly(2))->method('beginTransaction')
+            ->willReturnCallback(static function () use (&$level): bool {
+                self::assertSame(0, $level);
+                $level = 1;
+                return true;
+            });
+        $driver->method('execute')->willReturn(0);
+        $driver->expects(self::once())->method('rollbackTransaction')
+            ->willReturnCallback(static function () use (&$level, &$rollbacks, &$operations): bool {
+                self::assertSame(1, $level);
+                self::assertSame(0, $operations);
+                ++$rollbacks;
+                $level = 0;
+                return true;
+            });
+        $driver->expects(self::once())->method('commitTransaction')
+            ->willReturnCallback(static function () use (&$level, &$operations, &$rollbacks): bool {
+                self::assertSame(1, $level);
+                self::assertSame(1, $operations);
+                self::assertSame(1, $rollbacks);
+                $level = 0;
+                return true;
+            });
+        $driver->expects(self::never())->method('disconnect');
+        $driver->expects(self::exactly(3))->method('query')->willReturnOnConsecutiveCalls(
+            $this->statement($context),
+            $this->statement(self::healthyContext()),
+            $this->statement(['status' => 'committed', 'pid' => 42]),
+        );
+        $connection = $this->connection($driver);
+        $operation = static function () use (&$operations): string {
+            ++$operations;
+            return 'result';
+        };
+
+        try {
+            $connection->transaction($operation);
+            self::fail('An unsafe database configuration was accepted.');
+        } catch (StoreException $error) {
+            self::assertNotInstanceOf(TransactionFailure::class, $error);
+            self::assertStringContainsString($message, $error->getMessage());
+        }
+
+        self::assertSame(0, $operations);
+        self::assertSame(0, $level);
+        self::assertSame(1, $rollbacks);
+        self::assertSame('result', $connection->transaction($operation));
+        self::assertSame(1, $operations);
+        self::assertSame(0, $level);
+    }
+
+    /** @return iterable<string,array{string}> */
+    public static function durableModes(): iterable
+    {
+        yield 'synchronous commit' => ['on'];
+        yield 'remote apply' => ['remote_apply'];
+    }
+
+    #[DataProvider('durableModes')]
+    public function testDurableCommitModeAndStringDatabaseIntegersAreAccepted(string $mode): void
+    {
+        $level = 0;
+        $driver = $this->createMock(DriverInterface::class);
+        $driver->method('getType')->willReturn('Postgres');
+        $driver->method('isReadonly')->willReturn(false);
+        $driver->method('getTransactionLevel')->willReturnCallback(static function () use (&$level): int {
+            return $level;
+        });
+        $driver->expects(self::once())->method('beginTransaction')
+            ->willReturnCallback(static function () use (&$level): bool {
+                $level = 1;
+                return true;
+            });
+        $driver->method('execute')->willReturn(0);
+        $driver->expects(self::once())->method('commitTransaction')
+            ->willReturnCallback(static function () use (&$level): bool {
+                $level = 0;
+                return true;
+            });
+        $driver->expects(self::never())->method('rollbackTransaction');
+        $driver->expects(self::never())->method('disconnect');
+        $driver->expects(self::exactly(2))->method('query')->willReturnOnConsecutiveCalls(
+            $this->statement(array_replace(self::healthyContext(), [
+                'commit_mode' => $mode, 'pid' => '42', 'version' => '160000',
+            ])),
+            $this->statement(['status' => 'committed', 'pid' => '42']),
+        );
+        self::assertSame(42, $this->connection($driver)->transaction(static fn (): int => 42));
+        self::assertSame(0, $level);
+    }
+
+    /** @param array<string,mixed>|false $row */
+    private function statement(array|false $row): StatementInterface
+    {
+        $statement = $this->createMock(StatementInterface::class);
+        $statement->expects(self::once())->method('fetch')->willReturn($row);
+        $statement->expects(self::once())->method('close');
+        return $statement;
+    }
+
+    private function connection(DriverInterface $driver): Connection
+    {
+        $database = $this->createMock(DatabaseInterface::class);
+        $database->method('getDriver')->with(DatabaseInterface::WRITE)->willReturn($driver);
+        return new Connection($database, 'audit', 1000);
+    }
+}
