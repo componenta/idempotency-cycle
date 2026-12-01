@@ -31,10 +31,10 @@ final class Fixture
         }
     }
 
-    public static function database(string $schema): DatabaseInterface
+    public static function database(string $schema, ?string $dsn = null): DatabaseInterface
     {
-        $dsn = getenv('IDEMPOTENCY_TEST_DSN');
-        if ($dsn === false || $dsn === '') {
+        $dsn ??= getenv('IDEMPOTENCY_TEST_DSN') ?: null;
+        if ($dsn === null || $dsn === '') {
             throw new \RuntimeException('Set IDEMPOTENCY_TEST_DSN to an isolated PostgreSQL test database.');
         }
         $password = getenv('IDEMPOTENCY_TEST_PASSWORD');
@@ -50,9 +50,9 @@ final class Fixture
         return new Database('idempotency-tests', '', $driver);
     }
 
-    public function connection(): DatabaseInterface
+    public function connection(?string $dsn = null): DatabaseInterface
     {
-        return $this->databases[] = self::database($this->schema);
+        return $this->databases[] = self::database($this->schema, $dsn);
     }
 
     public function store(int $maxPayloadBytes = 16777216): PostgresStore
