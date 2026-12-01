@@ -1,0 +1,42 @@
+<?php
+declare(strict_types=1);
+
+use Componenta\Idempotency\{Attempt, Claim, Request, Unknown};
+use Componenta\Idempotency\Cycle\PostgresStore;
+use Componenta\Idempotency\Cycle\Tests\Fixture;
+use Cycle\Database\DatabaseInterface;
+
+require dirname(__DIR__, 2) . '/vendor/autoload.php';
+
+$schema = $argv[1] ?? throw new InvalidArgumentException('Missing schema.');
+$database = Fixture::database($schema);
+$driver = $database->getDriver(DatabaseInterface::WRITE);
+$statement = $driver->query('SELECT pg_backend_pid()');
+try {
+    echo (int) $statement->fetchColumn(), PHP_EOL;
+    fflush(STDOUT);
+} finally {
+    $statement->close();
+}
+$line = fgets(STDIN);
+if ($line === false) {
+    throw new RuntimeException('Missing transition command.');
+}
+$command = json_decode($line, true, 8, JSON_THROW_ON_ERROR);
+$request = Request::fromPayload('concurrency', 'transition', 'body');
+$attempt = new Attempt($request, $command['attempt']);
+$store = new PostgresStore($database, $schema, 20000);
+
+$result = match ($command['operation']) {
+    'inspect' => (static function () use ($store, $request, $attempt): string {
+        $state = $store->inspect($request);
+        return $state instanceof Unknown && $state->attempt->id === $attempt->id
+            ? 'unknown'
+            : get_debug_type($state);
+    })(),
+    'renew' => $store->renew(new Claim($attempt, $command['token'])),
+    'complete' => $store->complete(new Claim($attempt, $command['token']), 'owner-result'),
+    'resolve' => $store->resolveCompleted($attempt, 'recovery-result'),
+    default => throw new InvalidArgumentException('Unsupported transition command.'),
+};
+echo json_encode($result, JSON_THROW_ON_ERROR), PHP_EOL;

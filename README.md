@@ -139,7 +139,11 @@ an unexpired matching completed record, never for conflicts or owner mutations.
 ## Test scope and diagnostics
 
 The integration suite includes an explicit two-process database lock barrier and
-checks both workers are waiting for a lock before releasing it. Fault tests
+checks both workers are waiting for a lock before releasing it.
+The transition-race tests advance the logical clock while inspection and renewal
+are blocked, and race owner completion against privileged recovery. They verify
+that waiting operations see the committed expiry and only one terminal result
+wins, without relying on wall-clock sleep for expiry. Fault tests
 terminate the actual PostgreSQL backend before or after a commit, and separately
 simulate a driver losing an acknowledgement. A separate TCP relay drops COMMIT before forwarding it or suppresses the response
 after the server reports COMMIT and idle ReadyForQuery. Independent connections
