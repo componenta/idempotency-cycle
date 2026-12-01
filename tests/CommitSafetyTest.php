@@ -3,7 +3,7 @@ declare(strict_types=1);
 
 namespace Componenta\Idempotency\Cycle\Tests;
 
-use Componenta\Idempotency\{Claim, Completed, Executor, InProgress, Policy, Request, StoreException};
+use Componenta\Idempotency\{Claim, Completed, Executor, InProgress, Policy, Request, StoreException, Unknown};
 use Componenta\Idempotency\Cycle\PostgresStore;
 use Componenta\Idempotency\Cycle\Internal\TransactionFailure;
 use Cycle\Database\DatabaseInterface;
@@ -22,6 +22,51 @@ final class CommitSafetyTest extends TestCase
     protected function tearDown(): void
     {
         $this->fixture->close();
+    }
+
+    public function testLeaseCanExpireBeforeCommitAcknowledgementWithoutGrantingAnotherClaim(): void
+    {
+        $this->fixture->advance(86400);
+        $request = Request::fromPayload('faults', 'expired-before-claim-ack', 'body');
+        [$store] = $this->interceptCommit(function (DriverInterface $real): bool {
+            self::assertTrue($real->commitTransaction());
+            // Simulate acknowledgement delay deterministically: advance the
+            // authoritative clock after the physical commit but before returning.
+            $this->fixture->advance(2);
+            return true;
+        });
+        $claim = $store->acquire($request, new Policy(2, 120));
+        self::assertInstanceOf(Claim::class, $claim);
+        $fresh = $this->fixture->store();
+        $observed = $fresh->acquire($request, new Policy(60, 120));
+        self::assertInstanceOf(Unknown::class, $observed);
+        self::assertEquals($claim->attempt, $observed->attempt);
+        self::assertFalse($fresh->renew($claim));
+        self::assertTrue($fresh->complete($claim, 'definitive result'));
+        $result = $fresh->inspect($request);
+        self::assertInstanceOf(Completed::class, $result);
+        self::assertSame('definitive result', $result->payload);
+    }
+
+    public function testRetentionIsMeasuredFromSettlementSampleNotCommitAcknowledgement(): void
+    {
+        $this->fixture->advance(86400);
+        $fresh = $this->fixture->store();
+        $request = Request::fromPayload('faults', 'expired-before-settlement-ack', 'body');
+        $claim = $fresh->acquire($request, new Policy(60, 2));
+        self::assertInstanceOf(Claim::class, $claim);
+        [$store] = $this->interceptCommit(function (DriverInterface $real): bool {
+            self::assertTrue($real->commitTransaction());
+            $this->fixture->advance(2);
+            return true;
+        });
+        self::assertTrue($store->complete($claim, 'definitive result'));
+        self::assertNull($fresh->inspect($request));
+        $replacement = $fresh->acquire($request, new Policy(60, 120));
+        self::assertInstanceOf(Claim::class, $replacement);
+        self::assertNotSame($claim->attempt->id, $replacement->attempt->id);
+        self::assertFalse($fresh->complete($claim, 'stale result'));
+        self::assertTrue($fresh->complete($replacement, 'new result'));
     }
 
     public function testFalseCommitAcknowledgementNeverGrantsClaim(): void

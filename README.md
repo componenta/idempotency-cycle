@@ -50,6 +50,11 @@ in production. Cycle table prefixes are deliberately not applied.
 - Each operation samples PostgreSQL time after locking a persistent clock row.
   Its committed high-water mark prevents observed expiry from reviving on clock
   rollback, including across worker restarts. A forward jump can shorten deadlines.
+  Lease and retention are measured from the locked time sample, not the COMMIT
+  acknowledgement. Database work and network delays can consume the whole interval.
+  An expired lease still blocks other executions; an expired terminal retention
+  permits key reuse. Include transaction delays and the full retry horizon in
+  the retention policy; do not assume a minimum remaining TTL after a successful call.
 - The clock row also provides a simple, global serialization point per schema.
   Transactions are short; application callbacks run outside them. This is a
   correctness-first implementation, not a high-throughput partitioned store.
