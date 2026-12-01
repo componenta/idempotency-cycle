@@ -49,6 +49,26 @@ final class StorageGuardTest extends TestCase
         }
     }
 
+    public function testSameDriverReentrantOperationIsRejectedAndOuterTransactionCanCommit(): void
+    {
+        $database = $this->fixture->connection();
+        $outer = new Connection($database, $this->fixture->schema, 5000);
+        $inner = new Connection($database, $this->fixture->schema, 5000);
+        $independent = new Connection($this->fixture->connection(), $this->fixture->schema, 5000);
+        $result = $outer->transaction(static function () use ($inner, $independent): string {
+            try {
+                $inner->transaction(static fn () => self::fail('Reentrant transaction was invoked.'));
+                self::fail('Reentrant access was accepted.');
+            } catch (StoreException $e) {
+                self::assertStringContainsString('concurrent or reentrant operation', $e->getMessage());
+            }
+            self::assertSame('independent', $independent->transaction(static fn (): string => 'independent'));
+            return 'outer';
+        });
+        self::assertSame('outer', $result);
+        self::assertSame('reused', $inner->transaction(static fn (): string => 'reused'));
+    }
+
     public function testAllSafetySettingsAreEffectiveInsideTransaction(): void
     {
         $database = $this->fixture->connection();

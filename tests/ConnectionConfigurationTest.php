@@ -13,6 +13,52 @@ use PHPUnit\Framework\TestCase;
 
 final class ConnectionConfigurationTest extends TestCase
 {
+    /** @return iterable<string,array{int,bool}> */
+    public static function timeoutBounds(): iterable
+    {
+        yield 'smallest valid timeout' => [1, true];
+        yield 'largest valid timeout' => [2147483647, true];
+        yield 'zero timeout' => [0, false];
+        yield 'negative timeout' => [-1, false];
+        yield 'overflow timeout' => [2147483648, false];
+    }
+
+    #[DataProvider('timeoutBounds')]
+    public function testTimeoutBoundsAreValidatedBeforeDriverAccess(int $timeout, bool $valid): void
+    {
+        $database = $this->createMock(DatabaseInterface::class);
+        $driver = $this->createStub(DriverInterface::class);
+        $driver->method('getType')->willReturn('Postgres');
+        $driver->method('isReadonly')->willReturn(false);
+        $database->expects($valid ? self::once() : self::never())->method('getDriver')
+            ->with(DatabaseInterface::WRITE)->willReturn($driver);
+        if (!$valid) {
+            $this->expectException(\InvalidArgumentException::class);
+        }
+        $connection = new Connection($database, 'audit', $timeout);
+        self::assertSame($timeout, $connection->__debugInfo()['timeoutMilliseconds']);
+    }
+
+    /** @return iterable<string,array{string,bool}> */
+    public static function unsuitableDrivers(): iterable
+    {
+        yield 'non-PostgreSQL write driver' => ['SQLite', false];
+        yield 'read-only PostgreSQL driver' => ['Postgres', true];
+        yield 'non-PostgreSQL read-only driver' => ['MySQL', true];
+    }
+
+    #[DataProvider('unsuitableDrivers')]
+    public function testUnsuitableDriverCannotInitializeStore(string $type, bool $readOnly): void
+    {
+        $driver = $this->createMock(DriverInterface::class);
+        $driver->method('getType')->willReturn($type);
+        $driver->method('isReadonly')->willReturn($readOnly);
+        $driver->expects(self::never())->method('beginTransaction');
+        $this->expectException(StoreException::class);
+        $this->expectExceptionMessage('Cannot initialize PostgreSQL idempotency connection');
+        $this->connection($driver);
+    }
+
     /** @return array<string,int|string> */
     private static function healthyContext(): array
     {

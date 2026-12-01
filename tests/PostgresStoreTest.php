@@ -25,6 +25,65 @@ final class PostgresStoreTest extends TestCase
         $this->fixture->close();
     }
 
+    public function testMaximumRepresentableDeadlineRemainsUsableAndExpiresExactly(): void
+    {
+        $this->fixture->driver()->execute("UPDATE " . $this->fixture->table('idempotency_clock')
+            . " SET observed = :now", ['now' => PHP_INT_MAX - 1]);
+        $store = $this->fixture->store();
+        $request = Request::fromPayload('boundary', 'maximum-deadline', 'body');
+        $claim = $store->acquire($request, new Policy(1, 1));
+        self::assertInstanceOf(Claim::class, $claim);
+        $active = $store->inspect($request);
+        self::assertInstanceOf(InProgress::class, $active);
+        self::assertSame(PHP_INT_MAX, $active->leaseUntil);
+        self::assertTrue($store->complete($claim, 'result'));
+        $completed = $store->inspect($request);
+        self::assertInstanceOf(Completed::class, $completed);
+        self::assertSame(PHP_INT_MAX, $completed->expiresAt);
+        $this->fixture->advance(1);
+        self::assertNull($store->inspect($request));
+        self::assertSame(1, $store->pruneExpired());
+        $this->expectException(StoreException::class);
+        $this->expectExceptionMessage('Timestamp overflow');
+        $store->acquire($request, new Policy(1, 1));
+    }
+
+    public function testDefaultAndMaximumBatchAndPayloadConfiguration(): void
+    {
+        $store = new PostgresStore($this->fixture->connection(), $this->fixture->schema);
+        self::assertSame(16777216, $store->__debugInfo()['maxPayloadBytes']);
+        self::assertSame([], $store->findUnknown(1000));
+        self::assertSame(0, $store->pruneExpired(1000));
+        foreach (['findUnknown', 'pruneExpired'] as $method) {
+            try {
+                $store->$method(1001);
+                self::fail('Default batch maximum was exceeded.');
+            } catch (\InvalidArgumentException) {
+                self::assertSame([], $store->findUnknown());
+            }
+        }
+        $maximum = new PostgresStore($this->fixture->connection(), $this->fixture->schema,
+            maxPayloadBytes: 67108864, maxBatchSize: 10000);
+        self::assertSame(67108864, $maximum->__debugInfo()['maxPayloadBytes']);
+        self::assertSame([], $maximum->findUnknown(10000));
+        self::assertSame(0, $maximum->pruneExpired(10000));
+    }
+
+    public function testInstallationCreatesBothMaintenanceIndexes(): void
+    {
+        $statement = $this->fixture->driver()->query(
+            "SELECT indexname FROM pg_catalog.pg_indexes WHERE schemaname = :schema",
+            ['schema' => $this->fixture->schema],
+        );
+        try {
+            $indexes = array_column($statement->fetchAll(), 'indexname');
+        } finally {
+            $statement->close();
+        }
+        self::assertContains('idempotency_terminal_expiry', $indexes);
+        self::assertContains('idempotency_unresolved_identity', $indexes);
+    }
+
     public function testAdministrativeLimitsAreRejectedWithoutTouchingRecords(): void
     {
         $store = new PostgresStore($this->fixture->connection(), $this->fixture->schema, maxBatchSize: 100);

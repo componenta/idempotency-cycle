@@ -191,6 +191,77 @@ final class ConnectionFailureTest extends TestCase
         );
     }
 
+    /** @return iterable<string,array{bool,bool,int}> */
+    public static function invalidFinalBoundaries(): iterable
+    {
+        yield 'commit false with level zero' => [true, false, 0];
+        yield 'commit true with remaining transaction' => [true, true, 1];
+        yield 'rollback false with level zero' => [false, false, 0];
+        yield 'rollback true with remaining transaction' => [false, true, 1];
+    }
+
+    #[DataProvider('invalidFinalBoundaries')]
+    public function testFalseAcknowledgementOrWrongFinalLevelQuarantines(
+        bool $commit, bool $acknowledgement, int $finalLevel,
+    ): void {
+        $level = 0;
+        $driver = $this->createMock(DriverInterface::class);
+        $driver->method('getType')->willReturn('Postgres');
+        $driver->method('isReadonly')->willReturn(false);
+        $driver->method('getTransactionLevel')->willReturnCallback(static function () use (&$level): int {
+            return $level;
+        });
+        $driver->expects(self::once())->method('beginTransaction')->willReturnCallback(static function () use (&$level): bool {
+            $level = 1;
+            return true;
+        });
+        $driver->method('execute')->willReturn(0);
+        $statement = $this->createMock(StatementInterface::class);
+        $statement->expects(self::once())->method('fetch')->willReturn([
+            'commit_mode' => 'on', 'xid' => '123', 'pid' => 42,
+            'version' => 160000, 'fsync' => 'on', 'full_page_writes' => 'on',
+        ]);
+        $statement->expects(self::once())->method('close');
+        $driver->expects(self::once())->method('query')->willReturn($statement);
+        $boundary = $commit ? 'commitTransaction' : 'rollbackTransaction';
+        $driver->expects(self::once())->method($boundary)
+            ->willReturnCallback(static function () use (&$level, $finalLevel, $acknowledgement): bool {
+                $level = $finalLevel;
+                return $acknowledgement;
+            });
+        $driver->expects(self::never())->method($commit ? 'rollbackTransaction' : 'commitTransaction');
+        $driver->expects(self::once())->method('disconnect')->willReturnCallback(static function () use (&$level): void {
+            $level = 0;
+        });
+        $driver->method('isConnected')->willReturn(false);
+        $database = $this->database($driver);
+        $primary = new \RuntimeException('operation fault');
+        try {
+            (new Connection($database, 'audit', 1000))->transaction(static function () use ($commit, $primary): string {
+                if (!$commit) {
+                    throw $primary;
+                }
+                return 'must not escape';
+            });
+            self::fail('Unconfirmed transaction boundary was accepted.');
+        } catch (TransactionFailure $error) {
+            self::assertNull($error->disconnectFailure);
+            if ($commit) {
+                self::assertStringContainsString('confirm commit', $error->getPrevious()->getMessage());
+                self::assertNull($error->rollbackFailure);
+            } else {
+                self::assertSame($primary, $error->getPrevious());
+                self::assertInstanceOf(StoreException::class, $error->rollbackFailure);
+                self::assertStringContainsString('confirm rollback', $error->rollbackFailure->getMessage());
+            }
+        }
+        $this->expectException(StoreException::class);
+        $this->expectExceptionMessage('Discard this physical write driver');
+        (new Connection($database, 'audit', 1000))->transaction(
+            static fn () => self::fail('Quarantined driver was reused.'),
+        );
+    }
+
     private function database(DriverInterface $driver): DatabaseInterface
     {
         $database = $this->createMock(DatabaseInterface::class);
