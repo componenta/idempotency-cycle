@@ -69,12 +69,16 @@ final class Connection
             }
             $owned = true;
             $this->execute('SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE');
-            $this->execute('SET LOCAL search_path = pg_catalog, pg_temp');
-            $this->execute('SET LOCAL row_security = off');
-            // A timeout set within a statement cannot bound that same statement.
-            // Set the budgets before assigning the transaction ID and inspecting the server.
-            $this->execute("SET LOCAL statement_timeout = '{$this->timeoutMilliseconds}ms'");
-            $this->execute("SET LOCAL lock_timeout = '{$this->timeoutMilliseconds}ms'");
+            // Install independent transaction-local settings in one round trip.
+            // Qualify set_config: the connection's prior search path is not yet trusted.
+            // The timeout cannot bound this setup statement itself; set it before
+            // assigning the transaction ID and inspecting the server.
+            $timeout = $this->timeoutMilliseconds . 'ms';
+            $this->execute("SELECT pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true),
+                pg_catalog.set_config('row_security', 'off', true),
+                pg_catalog.set_config('statement_timeout', :statement_timeout, true),
+                pg_catalog.set_config('lock_timeout', :lock_timeout, true)",
+                ['statement_timeout' => $timeout, 'lock_timeout' => $timeout]);
             $context = $this->one("SELECT set_config('synchronous_commit', CASE WHEN current_setting('synchronous_commit') = 'remote_apply'
                     THEN 'remote_apply' ELSE 'on' END, true) AS commit_mode,
                 pg_current_xact_id()::text AS xid, pg_backend_pid() AS pid,

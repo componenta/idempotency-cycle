@@ -79,6 +79,8 @@ external operation simply because a lease expired.
 
 Transactions set local statement_timeout, lock_timeout, and synchronous_commit=on
 (preserving remote_apply). They use READ COMMITTED and a local safe search path.
+The search path, row-security and timeout settings share one transaction-local
+setup round trip; they are restored on commit and rollback.
 Timeouts are installed before assigning the transaction ID. The default timeout
 is 5000 ms; it does not cover transaction startup, the post-commit confirmation
 query or end-to-end network time. Configure driver-level timeouts as appropriate. Durable
@@ -135,6 +137,19 @@ line, branch and path coverage, HTML and Clover reports, JUnit results, and
 its resolved development lock file as an Actions artifact. Other cells run
 the suite without coverage. A configured report is not evidence that the suite
 passed; inspect the actual run before relying on its metrics.
+
+### Correctness-checked performance workload
+
+Run `php -d memory_limit=256M tools/benchmark.php` in the same disposable
+PostgreSQL environment used by the integration tests. It checks and measures
+60 independent acquire/complete/replay cycles per worker with one and four
+simultaneous processes, exact 16 MiB binary replay and oversized result
+rejection, paginated discovery of 120 unresolved attempts, and bounded cleanup
+of 301 terminal records. It reports p50/p95/p99 cycle latency, throughput,
+PHP worker peak memory and maintenance latency. CI retains the JSON with its
+coverage evidence. Timings are runner-specific observations, not performance
+thresholds or proof of a production service-level objective. The workload uses
+a randomly created test schema and must never target a production database.
 
 ## Storage safety requirements
 
@@ -235,17 +250,3 @@ and query caching, and never log raw exceptions or traces in production.
 ## License
 
 MIT.
-
-### Correctness-checked performance workload
-
-Run `php -d memory_limit=256M tools/benchmark.php` in the same disposable
-PostgreSQL environment used by the integration tests. It checks and measures
-60 independent acquire/complete/replay cycles per worker with one and four
-simultaneous processes, exact 16 MiB binary replay and oversized result
-rejection, paginated discovery of 120 unresolved attempts, and bounded cleanup
-of 301 terminal records. It reports p50/p95/p99 cycle latency, throughput,
-PHP worker peak memory and maintenance latency. CI retains the JSON with its
-coverage evidence. Timings are runner-specific observations, not performance
-thresholds or proof of a production service-level objective. The workload uses
-a randomly created test schema and must never target a production database.
-

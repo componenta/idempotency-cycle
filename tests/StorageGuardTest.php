@@ -5,6 +5,7 @@ namespace Componenta\Idempotency\Cycle\Tests;
 
 use Componenta\Idempotency\{Attempt, Claim, Completed, Executor, InProgress, Policy, Request, StoreException};
 use Componenta\Idempotency\Cycle\PostgresStore;
+use Componenta\Idempotency\Cycle\Internal\Connection;
 use Cycle\Database\Database;
 use Cycle\Database\DatabaseInterface;
 use Cycle\Database\Driver\DriverInterface;
@@ -46,6 +47,42 @@ final class StorageGuardTest extends TestCase
         } finally {
             $read->rollbackTransaction();
         }
+    }
+
+    public function testAllSafetySettingsAreEffectiveInsideTransaction(): void
+    {
+        $database = $this->fixture->connection();
+        $driver = $database->getDriver(DatabaseInterface::WRITE);
+        $driver->execute("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
+        $driver->execute("SET search_path = public, pg_catalog");
+        $driver->execute("SET statement_timeout = '19s'");
+        $driver->execute("SET lock_timeout = '11s'");
+        $driver->execute("SET synchronous_commit = off");
+        $driver->execute("SET row_security = on");
+        $connection = new Connection($database, $this->fixture->schema, 1000);
+
+        $read = static function () use ($driver): array {
+            $statement = $driver->query("SELECT current_setting('transaction_isolation') AS isolation,
+                current_setting('transaction_read_only') AS readonly,
+                current_setting('search_path') AS path, current_setting('statement_timeout') AS statement_timeout,
+                current_setting('lock_timeout') AS lock_timeout, current_setting('synchronous_commit') AS synchronous_commit,
+                current_setting('row_security') AS row_security");
+            try {
+                $row = $statement->fetch();
+                self::assertIsArray($row);
+                return $row;
+            } finally {
+                $statement->close();
+            }
+        };
+        $before = $read();
+        $inside = $connection->transaction($read);
+        self::assertSame([
+            'isolation' => 'read committed', 'readonly' => 'off',
+            'path' => 'pg_catalog, pg_temp', 'statement_timeout' => '1s',
+            'lock_timeout' => '1s', 'synchronous_commit' => 'on', 'row_security' => 'off',
+        ], $inside);
+        self::assertSame($before, $read());
     }
 
     public function testBorrowedSessionSettingsAreRestoredAfterCommitAndRollback(): void
