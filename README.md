@@ -62,8 +62,12 @@ successful result is returned only after the driver confirms commit and PostgreS
 reports the exact transaction ID committed on the original backend (`pg_xact_status`). An uncertain
 commit or rollback raises StoreException. The driver is quarantined and, when
 the adapter established ownership of the transaction, disconnected on a
-best-effort basis to release outstanding locks. An unconfirmed BEGIN never
-disconnects a session whose transaction ownership has not been established.
+best-effort basis to release outstanding locks. A returned disconnect call
+must also report an inactive connection and transaction level zero; otherwise
+cleanup is recorded as unconfirmed. This is a driver-level check, not proof
+of physical socket closure. An unconfirmed BEGIN, including a failed
+post-BEGIN transaction-level check, never rolls back or disconnects a session
+whose transaction ownership has not been established.
 Discard the adapter and its physical connection, then inspect on a fresh
 connection. Do not retry an uncertain
 external operation simply because a lease expired.
@@ -144,7 +148,8 @@ Fault tests also leave an owned transaction open deliberately on failed COMMIT
 or ROLLBACK and verify that the adapter disconnects the session and a separate
 connection can make progress. Cleanup failure never replaces the original error
 as the exception's previous cause; internal diagnostics retain rollback and
-disconnect errors when present.
+disconnect errors when present. Driver-only unit tests cover failed ownership
+checks and disconnect postconditions separately from the real PostgreSQL suite.
 Driver diagnostics may still contain SQL parameters. Do not log raw exceptions,
 traces or SQL in production; protect error reporting and driver logging.
 

@@ -240,6 +240,7 @@ final class CommitSafetyTest extends TestCase
             $driver->expects(self::once())->method('rollbackTransaction')->willReturnCallback(static fn (): bool => $rollback($real));
         }
         $driver->method('disconnect')->willReturnCallback($real->disconnect(...));
+        $driver->method('isConnected')->willReturnCallback($real->isConnected(...));
         $driver->method('query')->willReturnCallback($real->query(...));
         $driver->method('execute')->willReturnCallback($real->execute(...));
         $driver->expects($expectCommit ? self::once() : self::never())->method('commitTransaction')

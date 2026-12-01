@@ -55,7 +55,6 @@ final class Connection
         }
         $active[$this->driver] = true;
         $beginAttempted = false;
-        $begun = false;
         $owned = false;
         $boundaryInvalid = false;
         $commitAttempted = false;
@@ -64,8 +63,7 @@ final class Connection
                 throw new StoreException('Idempotency operations require an independent write transaction.');
             }
             $beginAttempted = true;
-            $begun = $this->driver->beginTransaction();
-            if (!$begun || $this->driver->getTransactionLevel() !== 1) {
+            if (!$this->driver->beginTransaction() || $this->driver->getTransactionLevel() !== 1) {
                 throw new StoreException('The driver did not confirm transaction start.');
             }
             $owned = true;
@@ -111,11 +109,11 @@ final class Connection
             }
             return $result;
         } catch (\Throwable $e) {
-            if ($commitAttempted || $boundaryInvalid || ($beginAttempted && !$begun)) {
+            if ($commitAttempted || $boundaryInvalid || ($beginAttempted && !$owned)) {
                 throw $this->quarantine($unusable, $owned,
                     'Transaction outcome unconfirmed; discard the connection and inspect authoritative state.', $e);
             }
-            if ($begun) {
+            if ($owned) {
                 try {
                     if ($this->driver->getTransactionLevel() !== 1
                         || !$this->driver->rollbackTransaction() || $this->driver->getTransactionLevel() !== 0) {
@@ -134,7 +132,7 @@ final class Connection
 
     /** @param \WeakMap<DriverInterface, true> $unusable */
     private function quarantine(
-        \WeakMap $unusable,
+        #[\SensitiveParameter] \WeakMap $unusable,
         bool $owned,
         string $message,
         #[\SensitiveParameter] \Throwable $failure,
@@ -149,6 +147,9 @@ final class Connection
         if ($owned) {
             try {
                 $this->driver->disconnect();
+                if ($this->driver->isConnected() || $this->driver->getTransactionLevel() !== 0) {
+                    throw new StoreException('The quarantined driver did not confirm disconnection.');
+                }
             } catch (\Throwable $error) {
                 $disconnectFailure = $error;
             }
