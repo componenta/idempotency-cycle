@@ -9,6 +9,9 @@ jobs:
   integration:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: adapter
     strategy:
       fail-fast: false
       matrix:
@@ -29,11 +32,20 @@ jobs:
           --health-timeout 5s
           --health-retries 12
     env:
+      IDEMPOTENCY_CORE_SHA: 684852cc75e5ff067675c006a56ef08d8a6774e0
       IDEMPOTENCY_TEST_DSN: 'pgsql:host=127.0.0.1;port=5432;dbname=idempotency_test;connect_timeout=3'
       IDEMPOTENCY_TEST_USER: idempotency_test
       IDEMPOTENCY_TEST_PASSWORD: test
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: adapter
+      - uses: actions/checkout@v4
+        with:
+          repository: componenta/idempotency
+          ref: ${{ env.IDEMPOTENCY_CORE_SHA }}
+          path: idempotency-core
+          persist-credentials: false
       - uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
@@ -41,5 +53,22 @@ jobs:
           tools: composer:v2
           coverage: none
       - run: composer validate --strict
+      - run: |
+          test "$(git -C ../idempotency-core rev-parse HEAD)" = "$IDEMPOTENCY_CORE_SHA"
+          php tools/development.php ../idempotency-core
       - run: composer update --no-interaction --prefer-dist --no-progress
+        env:
+          COMPOSER: composer.dev.json
+      - run: |
+          php -r '
+          require "vendor/autoload.php";
+          $actual = \Composer\InstalledVersions::getReference("componenta/idempotency");
+          if ($actual !== getenv("IDEMPOTENCY_CORE_SHA")) {
+              fwrite(STDERR, "Unexpected installed core revision: " . ($actual ?? "none") . PHP_EOL);
+              exit(1);
+          }
+          echo "Verified core revision: ", $actual, PHP_EOL;
+          '
       - run: composer check
+        env:
+          COMPOSER: composer.dev.json

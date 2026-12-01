@@ -108,6 +108,20 @@ be installed). Integration tests require a disposable PostgreSQL database and pe
 randomly named schemas. Never point them at production. CI provisions a database and runs both suites. The integration suite uses real
 PostgreSQL; the unit suite exercises injected driver failures.
 
+CI checks out the same reviewed core revision in every matrix job and verifies
+its installed Composer reference before running tests. Other dependencies are
+resolved normally by Composer. The production manifest and its `dev-main`
+constraint are unchanged. To test against a particular local core checkout:
+
+```sh
+php tools/development.php ../idempotency-core
+COMPOSER=composer.dev.json composer update
+COMPOSER=composer.dev.json composer check
+```
+
+The generated root uses a path repository, leaving `composer.json` untouched.
+Keep the development manifest and lock file local; they contain a checkout path.
+
 ## Storage safety requirements
 
 System schemas (including `pg_temp`) are rejected. The adapter checks both tables
