@@ -130,13 +130,16 @@ passed; inspect the actual run before relying on its metrics.
 ## Storage safety requirements
 
 System schemas (including `pg_temp`) are rejected. The adapter checks both tables
-are ordinary permanent logged relations without inheritance parents or children
-under relation locks. The locking, read, update and delete statements explicitly
+are ordinary permanent logged relations without inheritance parents or children,
+triggers or rewrite rules under relation locks. The catalog guard rejects all
+triggers and rules, including disabled ones; changing the behavior of these
+physical tables is unsupported. The locking, read, update and delete statements explicitly
 target the physical tables with `ONLY`; inherited rows must not participate.
 It rejects
 `fsync=off` or `full_page_writes=off`. Row-level security is disabled locally so a policy that hides a
 record causes an error instead of being mistaken for absence. Do not install
-application triggers, policies or rules on these tables. Use an exclusively
+policies on these tables. The adapter requires exclusive ownership of the
+schema and does not defend against arbitrary privileged modifications. Use an exclusively
 owned schema, a trusted driver and a direct or session-affine PostgreSQL
 connection. A transaction-pooling proxy is not supported by the same-backend
 commit check. Discard a write driver after an unconfirmed transaction; the

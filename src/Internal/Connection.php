@@ -223,9 +223,11 @@ final class Connection
             WHERE r.oid IN (CAST(:clock AS pg_catalog.regclass), CAST(:records AS pg_catalog.regclass))
                 AND r.relkind = 'r' AND r.relpersistence = 'p'
                 AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits AS i WHERE i.inhrelid = r.oid)
-                AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits AS i WHERE i.inhparent = r.oid)", ['clock' => $table, 'records' => $records]);
+                AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits AS i WHERE i.inhparent = r.oid)
+                AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger AS t WHERE t.tgrelid = r.oid)
+                AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite AS w WHERE w.ev_class = r.oid)", ['clock' => $table, 'records' => $records]);
         if (self::integer($relations['total'] ?? null) !== 2) {
-            throw new StoreException('Idempotency requires two permanent, logged PostgreSQL tables without inheritance.');
+            throw new StoreException('Idempotency requires two permanent, logged PostgreSQL tables without inheritance, triggers or rewrite rules.');
         }
         // The volatile clock expression is evaluated on the row delivered by the locked CTE,
         // not before waiting for its lock. Keep the existing tuple if time has not advanced.
