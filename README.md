@@ -91,7 +91,17 @@ to trusted callers. Authentication and authorization must precede replay.
 
 The constructor's maxPayloadBytes bounds each newly stored result (default
 16 MiB, configurable from 0 to 64 MiB). Oversized results fail without settlement.
-This is not a total storage quota. Set retention and schedule bounded cleanup.
+This is a logical per-result write limit, not a PHP memory limit or total
+storage quota. PostgreSQL base64 transfer and PHP/driver allocations can
+require several times the result size in process memory. A lower configured
+write limit does not restrict replay of previously stored larger results.
+Size the PHP memory budget for the largest retained result plus application
+overhead; memory exhaustion is not a recoverable StoreException. For example,
+the [CI boundary workload](https://github.com/componenta/idempotency-cycle/actions/runs/46710864439)
+observed approximately 69 MiB and 262 MiB of peak PHP allocation for 16 MiB
+and 64 MiB results, respectively. These measurements are not upper bounds,
+and do not include all native process allocations. Use an appropriate result
+size limit, retention policy and bounded cleanup for the deployment.
 `maxBatchSize` (default 1000, configurable from 100 to 10000) bounds both
 administrative operations. A non-positive or larger limit throws
 `InvalidArgumentException` before opening a transaction; it is never clamped.
