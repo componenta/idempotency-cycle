@@ -78,12 +78,17 @@ jobs:
         if: matrix.php == '8.4' && matrix.postgres == '16'
         run: |
           mkdir -p build/coverage
-          vendor/bin/phpunit --display-phpunit-notices --path-coverage --coverage-text --show-uncovered-for-coverage-text \
+          vendor/bin/phpunit --display-phpunit-notices --fail-on-phpunit-notice --exclude-group extended-model --path-coverage --coverage-text --show-uncovered-for-coverage-text \
             --coverage-clover build/coverage/clover.xml \
             --coverage-html build/coverage/html \
             --log-junit build/coverage/junit.xml
         env:
           XDEBUG_MODE: coverage
+      - name: Run extended model without path instrumentation
+        if: matrix.php == '8.4' && matrix.postgres == '16'
+        run: vendor/bin/phpunit --display-phpunit-notices --fail-on-phpunit-notice --group extended-model
+        env:
+          XDEBUG_MODE: 'off'
       - name: Run static analysis
         if: matrix.php == '8.4' && matrix.postgres == '16'
         run: composer analyse

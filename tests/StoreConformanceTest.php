@@ -5,6 +5,7 @@ namespace Componenta\Idempotency\Cycle\Tests;
 
 use Componenta\Idempotency\{Attempt, Claim, Completed, Conflict, InProgress, MemoryStore, Policy, Request, Retryable, Unknown};
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
 use Psr\Clock\ClockInterface;
 use Random\Engine\Mt19937;
@@ -28,8 +29,19 @@ final class StoreConformanceTest extends TestCase
         yield 'large' => [314159];
     }
 
+    public function testCoverageModelAgreesWithTheCoreReference(): void
+    {
+        $this->runSeededTransitions(0x1D3A, 500);
+    }
+
+    #[Group('extended-model')]
     #[DataProvider('seeds')]
     public function testSeededTransitionsAgreeWithTheCoreReference(int $seed): void
+    {
+        $this->runSeededTransitions($seed, 1000);
+    }
+
+    private function runSeededTransitions(int $seed, int $steps): void
     {
         $this->claims = [];
         $this->attemptIds = [];
@@ -64,7 +76,7 @@ final class StoreConformanceTest extends TestCase
                 }
             }
 
-            for ($step = 0; $step < 1000; ++$step) {
+            for ($step = 0; $step < $steps; ++$step) {
                 $store = $stores[$random->getInt(0, 1)];
                 $request = $requests[$random->getInt(0, count($requests) - 1)];
                 $policy = new Policy($random->getInt(1, 15), $random->getInt(1, 25));
@@ -123,7 +135,7 @@ final class StoreConformanceTest extends TestCase
 
                 // Compare externally visible state for every identity and both fingerprints
                 // periodically; this also checks that cleanup never removes live/unknown work.
-                if ($step % 10 === 0 || $step === 999) {
+                if ($step % 10 === 0 || $step === $steps - 1) {
                     foreach ($requests as $candidate) {
                         $this->assertStatus($memory->inspect($candidate), $store->inspect($candidate), $step);
                     }

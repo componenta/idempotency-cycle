@@ -137,8 +137,9 @@ The generated root uses a path repository, leaving `composer.json` untouched.
 Keep the development manifest and lock file out of Git; they contain a checkout
 path. One existing CI matrix cell (PHP 8.4 / PostgreSQL 16) collects Xdebug
 line, branch and path coverage, HTML and Clover reports, JUnit results, and
-its resolved development lock file as an Actions artifact. Other cells run
-the suite without coverage. A configured report is not evidence that the suite
+its resolved development lock file as an Actions artifact. The coverage cell runs the 500-step model with path instrumentation and the
+four extended seeds separately with Xdebug disabled to avoid multiplying
+instrumentation overhead. Other cells run the complete suite without coverage. A configured report is not evidence that the suite
 passed; inspect the actual run before relying on its metrics.
 
 ### Mutation testing
@@ -221,7 +222,7 @@ again. The relay is test-only and uses cleartext on loopback; configure a simple
 explicit TCP test DSN and never use this fixture with production data. The test role must be able to inspect and terminate its own
 sessions in the isolated test database. Store/record debug output omits
 credentials and results; sensitive callback arguments are redacted in PHP traces.
-Four seeded 1,000-step differential tests compare the SQL adapter with the core's
+A 500-step coverage model and four extended seeded 1,000-step differential tests compare the SQL adapter with the core's
 MemoryStore reference under the same logical clock, including stale ownership,
 conflicts, pagination and retention.
 Fault tests also leave an owned transaction open deliberately on failed COMMIT

@@ -209,7 +209,7 @@ final class StorageGuardTest extends TestCase
     private function interceptExecute(callable $beforeExecute): PostgresStore
     {
         $real = $this->fixture->connection()->getDriver(DatabaseInterface::WRITE);
-        $driver = $this->createMock(DriverInterface::class);
+        $driver = $this->createStub(DriverInterface::class);
         $driver->method('getType')->willReturn('Postgres');
         $driver->method('isReadonly')->willReturn(false);
         $driver->method('getTransactionLevel')->willReturnCallback($real->getTransactionLevel(...));
