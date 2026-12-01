@@ -60,8 +60,12 @@ Cycle reconnect=false and do not share an actively used connection with another
 fiber or transaction. Ordinary methods reject an existing transaction. A
 successful result is returned only after the driver confirms commit and PostgreSQL
 reports the exact transaction ID committed on the original backend (`pg_xact_status`). An uncertain
-commit or rollback raises StoreException; discard the adapter and its physical
-connection, then inspect on a fresh connection. Do not retry an uncertain
+commit or rollback raises StoreException. The driver is quarantined and, when
+the adapter established ownership of the transaction, disconnected on a
+best-effort basis to release outstanding locks. An unconfirmed BEGIN never
+disconnects a session whose transaction ownership has not been established.
+Discard the adapter and its physical connection, then inspect on a fresh
+connection. Do not retry an uncertain
 external operation simply because a lease expired.
 
 Transactions set local statement_timeout, lock_timeout, and synchronous_commit=on
@@ -109,7 +113,12 @@ connection. A transaction-pooling proxy is not supported by the same-backend
 commit check. Discard a write driver after an unconfirmed transaction; the
 adapter also rejects reuse of that driver object by any other store instance
 in the same PHP process. Do not share that driver with concurrent application
-code. The logical clock is locked on every operation, but its stored value is
+code. In particular, do not clone a connected Cycle driver or create another
+driver wrapper sharing the same native PDO connection. Use a nonpersistent
+dedicated connection; setting an appropriate server-side
+`idle_in_transaction_session_timeout` is recommended as a fallback for
+unreachable or abandoned sessions. The logical clock is locked on every
+operation, but its stored value is
 updated only when the observed second advances. Mutating SQL statements also
 verify the expected incarnation/state/deadline and ownership hash as a defense-in-depth measure;
 unexpected changes fail closed. Direct writes to these tables remain unsupported.
@@ -131,6 +140,11 @@ credentials and results; sensitive callback arguments are redacted in PHP traces
 A seeded 500-step differential test compares the SQL adapter with the core's
 MemoryStore reference under the same logical clock, including stale ownership,
 conflicts, pagination and retention.
+Fault tests also leave an owned transaction open deliberately on failed COMMIT
+or ROLLBACK and verify that the adapter disconnects the session and a separate
+connection can make progress. Cleanup failure never replaces the original error
+as the exception's previous cause; internal diagnostics retain rollback and
+disconnect errors when present.
 Driver diagnostics may still contain SQL parameters. Do not log raw exceptions,
 traces or SQL in production; protect error reporting and driver logging.
 

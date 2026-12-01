@@ -56,6 +56,8 @@ final class Connection
         $active[$this->driver] = true;
         $beginAttempted = false;
         $begun = false;
+        $owned = false;
+        $boundaryInvalid = false;
         $commitAttempted = false;
         try {
             if ($this->driver->getTransactionLevel() !== 0) {
@@ -66,6 +68,7 @@ final class Connection
             if (!$begun || $this->driver->getTransactionLevel() !== 1) {
                 throw new StoreException('The driver did not confirm transaction start.');
             }
+            $owned = true;
             $this->execute('SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE');
             $this->execute('SET LOCAL search_path = pg_catalog, pg_temp');
             $this->execute('SET LOCAL row_security = off');
@@ -92,9 +95,8 @@ final class Connection
             $result = $operation();
             if ($this->driver->getTransactionLevel() !== 1) {
                 // A missing or nested transaction can no longer be resolved safely here.
-                $unusable[$this->driver] = true;
-                $begun = false;
-                throw new StoreException('The idempotency transaction boundary changed; discard this write driver.');
+                $boundaryInvalid = true;
+                throw new StoreException('The idempotency transaction boundary changed.');
             }
             $commitAttempted = true;
             if (!$this->driver->commitTransaction() || $this->driver->getTransactionLevel() !== 0) {
@@ -109,9 +111,9 @@ final class Connection
             }
             return $result;
         } catch (\Throwable $e) {
-            if ($commitAttempted || ($beginAttempted && !$begun)) {
-                $unusable[$this->driver] = true;
-                throw new StoreException('Transaction outcome unconfirmed; discard the connection and inspect authoritative state.', 0, $e);
+            if ($commitAttempted || $boundaryInvalid || ($beginAttempted && !$begun)) {
+                throw $this->quarantine($unusable, $owned,
+                    'Transaction outcome unconfirmed; discard the connection and inspect authoritative state.', $e);
             }
             if ($begun) {
                 try {
@@ -120,14 +122,38 @@ final class Connection
                         throw new StoreException('The driver did not confirm rollback.');
                     }
                 } catch (\Throwable $rollback) {
-                    $unusable[$this->driver] = true;
-                    throw new StoreException('Rollback unconfirmed; discard the connection and inspect authoritative state.', 0, $rollback);
+                    throw $this->quarantine($unusable, $owned,
+                        'Rollback unconfirmed; discard the connection and inspect authoritative state.', $e, $rollback);
                 }
             }
             throw $e instanceof StoreException ? $e : new StoreException('PostgreSQL idempotency operation failed.', 0, $e);
         } finally {
             unset($active[$this->driver]);
         }
+    }
+
+    /** @param \WeakMap<DriverInterface, true> $unusable */
+    private function quarantine(
+        \WeakMap $unusable,
+        bool $owned,
+        string $message,
+        #[\SensitiveParameter] \Throwable $failure,
+        #[\SensitiveParameter] ?\Throwable $rollbackFailure = null,
+    ): StoreException {
+        $unusable[$this->driver] = true;
+        $disconnectFailure = null;
+        // A failed commit/rollback can leave the transaction and the global
+        // clock lock alive. Release the owned session instead of relying on
+        // the application to eventually destroy the poisoned driver.
+        // Never disconnect a session if BEGIN did not establish ownership.
+        if ($owned) {
+            try {
+                $this->driver->disconnect();
+            } catch (\Throwable $error) {
+                $disconnectFailure = $error;
+            }
+        }
+        return new TransactionFailure($message, $failure, $rollbackFailure, $disconnectFailure);
     }
 
     /** @return array{schema:string,timeoutMilliseconds:int} */

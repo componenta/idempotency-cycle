@@ -5,6 +5,7 @@ namespace Componenta\Idempotency\Cycle\Tests;
 
 use Componenta\Idempotency\{Claim, Completed, Executor, InProgress, Policy, Request, StoreException};
 use Componenta\Idempotency\Cycle\PostgresStore;
+use Componenta\Idempotency\Cycle\Internal\TransactionFailure;
 use Cycle\Database\DatabaseInterface;
 use Cycle\Database\Driver\DriverInterface;
 use PHPUnit\Framework\TestCase;
@@ -115,6 +116,67 @@ final class CommitSafetyTest extends TestCase
         self::assertInstanceOf(InProgress::class, $fresh->acquire($request, new Policy(60, 120)));
     }
 
+    public function testUnconfirmedCommitDisconnectsTheStillOpenOwnedSession(): void
+    {
+        $request = Request::fromPayload('faults', 'open-commit', 'body');
+        [$store, $database, $real] = $this->interceptCommit(static function (DriverInterface $real): bool {
+            self::assertSame(1, $real->getTransactionLevel());
+            self::assertTrue($real->isConnected());
+            // Neither COMMIT nor ROLLBACK was sent: the clock lock is still held.
+            return false;
+        });
+        $this->assertNoExecution($store, $request);
+        self::assertFalse($real->isConnected());
+        self::assertSame(0, $real->getTransactionLevel());
+
+        $fresh = new PostgresStore($this->fixture->connection(), $this->fixture->schema, 1000);
+        self::assertNull($fresh->inspect($request));
+        self::assertInstanceOf(Claim::class, $fresh->acquire($request, new Policy(60, 120)));
+
+        $this->expectException(StoreException::class);
+        $this->expectExceptionMessage('Discard this physical write driver');
+        (new PostgresStore($database, $this->fixture->schema))->inspect($request);
+    }
+
+    public function testUnconfirmedRollbackDisconnectsAndPreservesTheOriginalFailure(): void
+    {
+        $request = Request::fromPayload('faults', 'open-rollback', 'body');
+        $fresh = $this->fixture->store();
+        $claim = $fresh->acquire($request, new Policy(60, 120));
+        self::assertInstanceOf(Claim::class, $claim);
+        [$store, $database, $real] = $this->interceptCommit(
+            static fn (DriverInterface $driver): bool => throw new \LogicException('COMMIT must not be attempted.'),
+            static function (DriverInterface $driver): bool {
+                self::assertSame(1, $driver->getTransactionLevel());
+                throw new \RuntimeException('Injected rollback failure before sending ROLLBACK.');
+            },
+            maxPayloadBytes: 0,
+            expectCommit: false,
+        );
+        try {
+            $store->complete($claim, 'exceeds the limit');
+            self::fail('The failed rollback was not reported.');
+        } catch (TransactionFailure $error) {
+            self::assertStringContainsString('Rollback unconfirmed', $error->getMessage());
+            self::assertInstanceOf(StoreException::class, $error->getPrevious());
+            self::assertStringContainsString('payload limit', $error->getPrevious()->getMessage());
+            self::assertInstanceOf(\RuntimeException::class, $error->rollbackFailure);
+            self::assertStringContainsString('Injected rollback failure', $error->rollbackFailure->getMessage());
+            self::assertNull($error->disconnectFailure);
+        }
+        self::assertFalse($real->isConnected());
+        self::assertSame(0, $real->getTransactionLevel());
+        self::assertInstanceOf(InProgress::class, $fresh->inspect($request));
+        self::assertTrue($fresh->complete($claim, 'verified'));
+        $result = $fresh->inspect($request);
+        self::assertInstanceOf(Completed::class, $result);
+        self::assertSame('verified', $result->payload);
+
+        $this->expectException(StoreException::class);
+        $this->expectExceptionMessage('Discard this physical write driver');
+        (new PostgresStore($database, $this->fixture->schema))->inspect($request);
+    }
+
     private function backendPid(DriverInterface $driver): int
     {
         $statement = $driver->query('SELECT pg_backend_pid()');
@@ -157,23 +219,34 @@ final class CommitSafetyTest extends TestCase
     }
 
     /** @param callable(DriverInterface):bool $commit
-     * @return array{PostgresStore, DatabaseInterface}
+     * @param (callable(DriverInterface):bool)|null $rollback
+     * @return array{PostgresStore, DatabaseInterface, DriverInterface}
      */
-    private function interceptCommit(callable $commit): array
-    {
+    private function interceptCommit(
+        callable $commit,
+        ?callable $rollback = null,
+        int $maxPayloadBytes = 16777216,
+        bool $expectCommit = true,
+    ): array {
         $real = $this->fixture->connection()->getDriver(DatabaseInterface::WRITE);
         $driver = $this->createMock(DriverInterface::class);
         $driver->method('getType')->willReturn('Postgres');
         $driver->method('isReadonly')->willReturn(false);
         $driver->method('getTransactionLevel')->willReturnCallback($real->getTransactionLevel(...));
         $driver->method('beginTransaction')->willReturnCallback($real->beginTransaction(...));
-        $driver->method('rollbackTransaction')->willReturnCallback($real->rollbackTransaction(...));
+        if ($rollback === null) {
+            $driver->method('rollbackTransaction')->willReturnCallback($real->rollbackTransaction(...));
+        } else {
+            $driver->expects(self::once())->method('rollbackTransaction')->willReturnCallback(static fn (): bool => $rollback($real));
+        }
+        $driver->method('disconnect')->willReturnCallback($real->disconnect(...));
         $driver->method('query')->willReturnCallback($real->query(...));
         $driver->method('execute')->willReturnCallback($real->execute(...));
-        $driver->expects(self::once())->method('commitTransaction')->willReturnCallback(static fn (): bool => $commit($real));
+        $driver->expects($expectCommit ? self::once() : self::never())->method('commitTransaction')
+            ->willReturnCallback(static fn (): bool => $commit($real));
         $database = $this->createMock(DatabaseInterface::class);
         $database->method('getDriver')->with(DatabaseInterface::WRITE)->willReturn($driver);
-        return [new PostgresStore($database, $this->fixture->schema), $database];
+        return [new PostgresStore($database, $this->fixture->schema, maxPayloadBytes: $maxPayloadBytes), $database, $real];
     }
 
     private function assertNoExecution(PostgresStore $store, Request $request): void
