@@ -11,8 +11,8 @@
     },
     "timeoutsAsEscaped": true,
     "testFrameworkExtraArgs": "--filter=/^(?!.*testConcurrentProcessesGrantOnlyOneClaimAndRetainItAfterExit).*(ConnectionFailureTest|CommitConfirmationTest|ConnectionConfigurationTest|RecordTest|PostgresStoreTest|StorageGuardTest|StorageHooksGuardTest|InheritanceGuardTest|ExecutorFailureTest)/",
-    "minMsi": 0,
-    "minCoveredMsi": 0,
+    "minMsi": 90,
+    "minCoveredMsi": 90,
     "logs": {
         "text": "build/coverage/infection.log",
         "summaryJson": "build/coverage/infection-summary.json"

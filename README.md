@@ -148,9 +148,9 @@ The Infection baseline covers production source with focused unit and real
 PostgreSQL scenarios (transaction boundaries, state transitions, row guards,
 recovery, and result replay). Expensive subprocess/network faults and the seeded
 model remain in the full matrix but are excluded from per-mutant runs. The
-initial mutation baseline retains all scores and escaped mutants; it does not
-claim full-suite mutation coverage or enforce an arbitrary target before the
-baseline is measured. Run `mkdir -p build/coverage && infection --no-interaction`
+mutation job retains all scores and escaped mutants and enforces a 90% minimum
+MSI and covered MSI. Timeouts count as escaped. The score is for the focused
+suite, not the full integration suite. Run `mkdir -p build/coverage && infection --no-interaction`
 with Infection 0.35.14, a coverage driver and the isolated integration database.
 
 ### Correctness-checked performance workload
