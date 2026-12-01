@@ -487,6 +487,31 @@ final class PostgresStoreTest extends TestCase
         }
     }
 
+    public function testClockPersistsTheAuthoritativeSampleBeforeReturningClaim(): void
+    {
+        $clock = $this->fixture->table('idempotency_clock');
+        // A fresh test schema has no attempts. Force a known older clock value
+        // so acquisition must update it regardless of runner timing.
+        self::assertSame(1, $this->fixture->driver()->execute("UPDATE $clock SET observed = 1"));
+        $store = $this->fixture->store();
+        $request = Request::fromPayload('clock', 'persist-sample', 'input');
+        $claim = $store->acquire($request, new Policy(60, 120));
+        self::assertInstanceOf(Claim::class, $claim);
+
+        $statement = $this->fixture->driver()->query("SELECT observed FROM $clock");
+        try {
+            $observed = (int) $statement->fetchColumn();
+        } finally {
+            $statement->close();
+        }
+        self::assertGreaterThan(1, $observed);
+        // A separate physical connection observes the committed claim, using
+        // the deadline calculated from the exact persisted acquisition sample.
+        $state = $this->fixture->store()->inspect($request);
+        self::assertInstanceOf(InProgress::class, $state);
+        self::assertSame($observed + 60, $state->leaseUntil);
+    }
+
     public function testClockDoesNotRewriteItsTupleWhenTimeHasNotAdvanced(): void
     {
         $this->fixture->advance(3600);
