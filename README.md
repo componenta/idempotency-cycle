@@ -188,6 +188,8 @@ The Unix subprocess helper uses nonblocking pipes and monotonic deadlines for
 worker responses and exit, drains diagnostics, and bounds buffered output.
 Database-free tests exercise real child PHP processes, including hung workers,
 partial replies, excessive output and nonzero exit codes.
+A reported network fault is accepted only after the relay exits successfully
+without additional protocol output; receiving a marker alone is insufficient.
 Database-free record tests also exercise exact expiry boundaries, byte-exact
 ownership, binary payload hydration, malformed storage values and signed integer
 limits using the actual core value objects.

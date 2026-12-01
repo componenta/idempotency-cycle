@@ -73,6 +73,14 @@ final class Process
         }
     }
 
+    /** A final protocol message is valid only if the child exits successfully. */
+    public function readFinalLine(int $readTimeoutMilliseconds = 10000, int $exitTimeoutMilliseconds = 5000): string
+    {
+        $line = $this->readLine($readTimeoutMilliseconds);
+        $this->waitForSuccess($exitTimeoutMilliseconds);
+        return $line;
+    }
+
     public function waitForSuccess(int $timeoutMilliseconds = 5000): void
     {
         $deadline = self::deadline($timeoutMilliseconds);

@@ -52,7 +52,7 @@ final class CommitProxy
         }
         $this->process = new Process([PHP_BINARY, __DIR__ . '/commit-proxy.php', $host, $port, $mode, (string) $commitNumber]);
         try {
-            $ready = $this->read();
+            $ready = self::decodeResponse($this->process->readLine());
             if (!isset($ready['port']) || !is_int($ready['port']) || $ready['port'] < 1 || $ready['port'] > 65535) {
                 throw new \RuntimeException('The test relay did not report a valid local port.');
             }
@@ -66,9 +66,15 @@ final class CommitProxy
     }
 
     /** @return array<string,mixed> */
-    public function read(): array
+    public function awaitFault(): array
     {
-        $line = ($this->process ?? throw new \LogicException('The test relay is closed.'))->readLine();
+        $process = $this->process ?? throw new \LogicException('The test relay is closed.');
+        return self::decodeResponse($process->readFinalLine());
+    }
+
+    /** @return array<string,mixed> */
+    private static function decodeResponse(string $line): array
+    {
         $response = json_decode($line, true, 8, JSON_THROW_ON_ERROR);
         if (!is_array($response)) {
             throw new \RuntimeException('Invalid test relay response.');

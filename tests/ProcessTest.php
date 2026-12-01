@@ -76,4 +76,27 @@ final class ProcessTest extends TestCase
             $process->close();
         }
     }
+
+    public function testFinalLineRequiresSuccessfulExit(): void
+    {
+        $process = new Process([PHP_BINARY, '-r', 'echo "done\n";']);
+        try {
+            self::assertSame("done\n", $process->readFinalLine());
+        } finally {
+            $process->close();
+        }
+    }
+
+    #[DataProvider('exitFailures')]
+    public function testFinalLineCannotHideAnUnsuccessfulExit(string $script, string $message, int $timeout): void
+    {
+        $process = new Process([PHP_BINARY, '-r', $script]);
+        try {
+            $this->expectException(\RuntimeException::class);
+            $this->expectExceptionMessage($message);
+            $process->readFinalLine(5000, $timeout);
+        } finally {
+            $process->close();
+        }
+    }
 }

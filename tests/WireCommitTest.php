@@ -63,7 +63,7 @@ final class WireCommitTest extends TestCase
             } catch (StoreException) {
                 self::assertSame(0, $calls);
             }
-            self::assertSame(['boundary' => $boundary, 'commit' => 1], $proxy->read());
+            self::assertSame(['boundary' => $boundary, 'commit' => 1], $proxy->awaitFault());
             $fresh = $this->fixture->store();
             if ($boundary === 'before') {
                 self::assertNull($fresh->inspect($request));
@@ -93,7 +93,7 @@ final class WireCommitTest extends TestCase
                 $store->complete($claim, "\0verified");
                 self::fail('A faulted settlement was acknowledged.');
             } catch (StoreException) {
-                self::assertSame(['boundary' => $boundary, 'commit' => 1], $proxy->read());
+                self::assertSame(['boundary' => $boundary, 'commit' => 1], $proxy->awaitFault());
             }
             if ($boundary === 'before') {
                 self::assertInstanceOf(InProgress::class, $fresh->inspect($request));
@@ -138,7 +138,7 @@ final class WireCommitTest extends TestCase
                 self::assertStringContainsString('Discard this physical write driver', $error->recordingFailure->getMessage());
                 $attempt = $error->attempt;
             }
-            self::assertSame(['boundary' => $boundary, 'commit' => 2], $proxy->read());
+            self::assertSame(['boundary' => $boundary, 'commit' => 2], $proxy->awaitFault());
             self::assertNotNull($attempt);
 
             $fresh = $this->fixture->store();
