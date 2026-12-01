@@ -228,6 +228,12 @@ and two different fingerprints competing at the exact retention boundary.
 Both workers reach a real database lock barrier before the clock advances;
 assertions verify that only the winning incarnation remains.
 
+A caller-owned transaction started through raw SQL is also tested: Cycle's
+nesting counter remains zero, but acquisition fails without committing,
+rolling back or disconnecting that session. The caller retains responsibility
+for resolving the transaction and must discard the quarantined driver before
+reusing it for idempotency operations.
+
 The integration suite includes an explicit two-process database lock barrier and
 checks both workers are waiting for a lock before releasing it.
 The transition-race tests advance the logical clock while inspection and renewal

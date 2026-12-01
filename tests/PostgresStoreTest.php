@@ -473,6 +473,60 @@ final class PostgresStoreTest extends TestCase
         self::assertInstanceOf(Claim::class, $store->acquire($request, $this->policy));
     }
 
+    public function testCallerOwnedRawSqlTransactionIsNotAdoptedOrDisconnected(): void
+    {
+        $database = $this->fixture->connection();
+        $driver = $database->getDriver(DatabaseInterface::WRITE);
+        $observer = $this->fixture->driver();
+        $table = $this->fixture->table('caller_transaction_probe');
+        $observer->execute("CREATE TABLE $table (id integer PRIMARY KEY)");
+        $count = static function (\Cycle\Database\Driver\DriverInterface $connection) use ($table): int {
+            $statement = $connection->query("SELECT count(*) FROM $table");
+            try {
+                return (int) $statement->fetchColumn();
+            } finally {
+                $statement->close();
+            }
+        };
+        $store = new PostgresStore($database, $this->fixture->schema);
+        $request = Request::fromPayload('scope', 'raw-transaction', 'body');
+        $calls = 0;
+        // SQL-issued BEGIN is not reflected in Cycle's nesting counter.
+        $driver->execute('BEGIN');
+        $committed = false;
+        try {
+            self::assertSame(0, $driver->getTransactionLevel());
+            self::assertSame(1, $driver->execute("INSERT INTO $table (id) VALUES (1)"));
+            self::assertSame(0, $count($observer));
+            try {
+                (new Executor($store, $this->policy))->execute($request, static function () use (&$calls): string {
+                    ++$calls;
+                    return 'must not run';
+                });
+                self::fail('Caller-owned SQL transaction was adopted.');
+            } catch (StoreException) {
+                self::assertSame(0, $calls);
+                self::assertTrue($driver->isConnected());
+                self::assertSame(0, $driver->getTransactionLevel());
+                self::assertSame(1, $count($driver));
+                self::assertSame(0, $count($observer));
+            }
+            $driver->execute('COMMIT');
+            $committed = true;
+        } finally {
+            if (!$committed) {
+                $driver->execute('ROLLBACK');
+            }
+        }
+        self::assertSame(1, $count($observer));
+        $fresh = $this->fixture->store();
+        self::assertNull($fresh->inspect($request));
+        self::assertInstanceOf(Claim::class, $fresh->acquire($request, $this->policy));
+        $this->expectException(StoreException::class);
+        $this->expectExceptionMessage('Discard this physical write driver');
+        $store->inspect($request);
+    }
+
     public function testInstallationDoesNotReplaceExistingData(): void
     {
         $store = $this->fixture->store();
