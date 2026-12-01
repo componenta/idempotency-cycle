@@ -1,0 +1,248 @@
+<?php
+declare(strict_types=1);
+
+namespace Componenta\Idempotency\Cycle;
+
+use Componenta\Idempotency\{Attempt, Claim, Completed, Conflict, InProgress, Policy, PrunableStoreInterface, RecoveryStoreInterface, Request, Retryable, StoreException, StoreInterface, Unknown, UnknownAttemptProviderInterface};
+use Componenta\Idempotency\Cycle\Internal\{Connection, Record};
+use Cycle\Database\DatabaseInterface;
+
+final class PostgresStore implements StoreInterface, RecoveryStoreInterface, PrunableStoreInterface, UnknownAttemptProviderInterface
+{
+    private readonly Connection $connection;
+    private readonly string $table;
+
+    public function __construct(
+        DatabaseInterface $database,
+        string $schema = 'public',
+        int $timeoutMilliseconds = 5000,
+        private readonly int $maxPayloadBytes = 16777216,
+    ) {
+        if ($maxPayloadBytes < 0 || $maxPayloadBytes > 67108864) {
+            throw new \InvalidArgumentException('Payload limit must be between 0 and 64 MiB.');
+        }
+        $this->connection = new Connection($database, $schema, $timeoutMilliseconds);
+        $this->table = $this->connection->table('idempotency_records');
+    }
+
+    #[\Override]
+    public function acquire(Request $request, Policy $policy): Claim|InProgress|Unknown|Completed|Conflict
+    {
+        return $this->connection->transaction(function () use ($request, $policy): Claim|InProgress|Unknown|Completed|Conflict {
+            $now = $this->connection->now();
+            $record = $this->record($request);
+            if ($record !== null && !$record->expired($now)) {
+                $status = $record->status($request, $now);
+                if (!$status instanceof Retryable) {
+                    return $status;
+                }
+            }
+            $claim = new Claim(new Attempt($request, bin2hex(random_bytes(16))), bin2hex(random_bytes(32)));
+            $deadline = self::deadline($now, $policy->leaseSeconds);
+            $changed = $this->connection->execute("INSERT INTO $this->table
+                (scope, operation_key, fingerprint, attempt, token_hash, state, deadline, lease_seconds, retention_seconds, payload)
+                VALUES (decode(:scope, 'hex'), decode(:key, 'hex'), :fingerprint, :attempt, :token_hash, 'active', :deadline, :lease, :retention, NULL)
+                ON CONFLICT (scope, operation_key) DO UPDATE SET
+                    fingerprint = excluded.fingerprint, attempt = excluded.attempt, token_hash = excluded.token_hash,
+                    state = 'active', deadline = excluded.deadline, lease_seconds = excluded.lease_seconds,
+                    retention_seconds = excluded.retention_seconds, payload = NULL",
+                self::identity($request) + ['fingerprint' => $request->fingerprint, 'attempt' => $claim->attempt->id,
+                    'token_hash' => hash('sha256', $claim->token()), 'deadline' => $deadline,
+                    'lease' => $policy->leaseSeconds, 'retention' => $policy->retentionSeconds]);
+            if ($changed !== 1) {
+                throw new StoreException('Expected exactly one acquired record.');
+            }
+            return $claim;
+        });
+    }
+
+    #[\Override]
+    public function inspect(Request $request): InProgress|Unknown|Completed|Conflict|Retryable|null
+    {
+        return $this->connection->transaction(function () use ($request): InProgress|Unknown|Completed|Conflict|Retryable|null {
+            $now = $this->connection->now();
+            $record = $this->record($request);
+            return $record === null || $record->expired($now) ? null : $record->status($request, $now);
+        });
+    }
+
+    #[\Override]
+    public function renew(#[\SensitiveParameter] Claim $claim): bool
+    {
+        return $this->ownerMutation($claim, function (#[\SensitiveParameter] Record $record, int $now): bool {
+            if ($record->unknown($now)) {
+                return false;
+            }
+            $this->change($record->attempt->request, 'active',
+                max($record->deadline, self::deadline($now, $record->leaseSeconds)));
+            return true;
+        });
+    }
+
+    #[\Override]
+    public function complete(#[\SensitiveParameter] Claim $claim, #[\SensitiveParameter] string $payload): bool
+    {
+        return $this->ownerMutation($claim, fn (#[\SensitiveParameter] Record $record, int $now): bool => $this->settle($record, $now, $payload));
+    }
+
+    #[\Override]
+    public function markUnknown(#[\SensitiveParameter] Claim $claim): bool
+    {
+        return $this->ownerMutation($claim, function (#[\SensitiveParameter] Record $record, int $now): bool {
+            $this->change($record->attempt->request, 'unknown', $record->deadline);
+            return true;
+        });
+    }
+
+    #[\Override]
+    public function abandon(#[\SensitiveParameter] Claim $claim): bool
+    {
+        return $this->ownerMutation($claim, fn (#[\SensitiveParameter] Record $record, int $now): bool => $this->settle($record, $now, null));
+    }
+
+    #[\Override]
+    public function resolveCompleted(Attempt $attempt, #[\SensitiveParameter] string $payload): bool
+    {
+        return $this->recoveryMutation($attempt, fn (#[\SensitiveParameter] Record $record, int $now): bool => $this->settle($record, $now, $payload));
+    }
+
+    #[\Override]
+    public function resolveRetryable(Attempt $attempt): bool
+    {
+        return $this->recoveryMutation($attempt, fn (#[\SensitiveParameter] Record $record, int $now): bool => $this->settle($record, $now, null));
+    }
+
+    #[\Override]
+    public function findUnknown(int $limit = 100, ?Request $after = null): array
+    {
+        self::validateLimit($limit);
+        return $this->connection->transaction(function () use ($limit, $after): array {
+            $now = $this->connection->now();
+            $cursor = $after === null ? '' : " AND (scope, operation_key) > (decode(:scope, 'hex'), decode(:key, 'hex'))";
+            $rows = $this->connection->all("SELECT encode(scope, 'hex') AS scope_hex, encode(operation_key, 'hex') AS key_hex, fingerprint, attempt
+                FROM $this->table WHERE state IN ('active', 'unknown') AND (state = 'unknown' OR deadline <= :now)$cursor
+                ORDER BY scope, operation_key LIMIT CAST(:limit AS bigint)",
+                ['now' => $now, 'limit' => $limit] + ($after === null ? [] : self::identity($after)));
+            $attempts = [];
+            foreach ($rows as $row) {
+                $scope = hex2bin(Connection::string($row['scope_hex'] ?? null));
+                $key = hex2bin(Connection::string($row['key_hex'] ?? null));
+                if ($scope === false || $key === false) {
+                    throw new StoreException('Invalid stored identity.');
+                }
+                $attempts[] = new Attempt(new Request($scope, $key, Connection::string($row['fingerprint'] ?? null)),
+                    Connection::string($row['attempt'] ?? null));
+            }
+            return $attempts;
+        });
+    }
+
+    #[\Override]
+    public function pruneExpired(int $limit = 100): int
+    {
+        self::validateLimit($limit);
+        return $this->connection->transaction(function () use ($limit): int {
+            $now = $this->connection->now();
+            return $this->connection->execute("DELETE FROM $this->table AS r USING (
+                SELECT scope, operation_key FROM $this->table WHERE state IN ('completed', 'retryable') AND deadline <= :now
+                ORDER BY deadline, scope, operation_key LIMIT CAST(:limit AS bigint)
+            ) AS expired WHERE r.scope = expired.scope AND r.operation_key = expired.operation_key",
+                ['now' => $now, 'limit' => $limit]);
+        });
+    }
+
+    /** @param callable(Record,int):bool $mutation */
+    private function ownerMutation(#[\SensitiveParameter] Claim $claim, callable $mutation): bool
+    {
+        return $this->connection->transaction(function () use ($claim, $mutation): bool {
+            $now = $this->connection->now();
+            $record = $this->record($claim->attempt->request);
+            return $record !== null && $record->owned($claim) && $mutation($record, $now);
+        });
+    }
+
+    /** @param callable(Record,int):bool $mutation */
+    private function recoveryMutation(Attempt $attempt, callable $mutation): bool
+    {
+        return $this->connection->transaction(function () use ($attempt, $mutation): bool {
+            $now = $this->connection->now();
+            $record = $this->record($attempt->request);
+            return $record !== null && $record->unknown($now) && $record->matches($attempt) && $mutation($record, $now);
+        });
+    }
+
+    private function settle(#[\SensitiveParameter] Record $record, int $now, #[\SensitiveParameter] ?string $payload): bool
+    {
+        if ($payload !== null && strlen($payload) > $this->maxPayloadBytes) {
+            throw new StoreException('Result exceeds the configured payload limit.');
+        }
+        $deadline = self::deadline($now, $record->retentionSeconds);
+        $payloadExpression = $payload === null ? 'NULL' : "decode(:payload, 'base64')";
+        $parameters = self::identity($record->attempt->request) + [
+            'state' => $payload === null ? 'retryable' : 'completed', 'deadline' => $deadline,
+        ];
+        if ($payload !== null) {
+            $parameters['payload'] = base64_encode($payload);
+        }
+        $changed = $this->connection->execute("UPDATE $this->table SET state = :state, deadline = :deadline,
+            token_hash = NULL, payload = $payloadExpression
+            WHERE scope = decode(:scope, 'hex') AND operation_key = decode(:key, 'hex')", $parameters);
+        if ($changed !== 1) {
+            throw new StoreException('Expected exactly one settled record.');
+        }
+        return true;
+    }
+
+    private function change(Request $request, string $state, int $deadline): void
+    {
+        $changed = $this->connection->execute("UPDATE $this->table SET state = :state, deadline = :deadline
+            WHERE scope = decode(:scope, 'hex') AND operation_key = decode(:key, 'hex')",
+            self::identity($request) + ['state' => $state, 'deadline' => $deadline]);
+        if ($changed !== 1) {
+            throw new StoreException('Expected exactly one changed record.');
+        }
+    }
+
+    private function record(Request $request): ?Record
+    {
+        $row = $this->connection->one("SELECT fingerprint, attempt, token_hash, state, deadline, lease_seconds, retention_seconds,
+            encode(payload, 'base64') AS payload FROM $this->table
+            WHERE scope = decode(:scope, 'hex') AND operation_key = decode(:key, 'hex')", self::identity($request));
+        return $row === null ? null : Record::fromRow($request, $row);
+    }
+
+    /** @return array{scope:string,key:string} */
+    private static function identity(Request $request): array
+    {
+        return ['scope' => bin2hex($request->scope), 'key' => bin2hex($request->key)];
+    }
+
+    private static function deadline(int $now, int $seconds): int
+    {
+        if ($now > PHP_INT_MAX - $seconds) {
+            throw new StoreException('Timestamp overflow.');
+        }
+        return $now + $seconds;
+    }
+
+    private static function validateLimit(int $limit): void
+    {
+        if ($limit < 1) {
+            throw new \InvalidArgumentException('Limit must be positive.');
+        }
+    }
+
+    private function __clone() {}
+
+    /** @return array<string,mixed> */
+    public function __serialize(): array
+    {
+        throw new \LogicException('Database stores must not be serialized.');
+    }
+
+    /** @param array<array-key,mixed> $data */
+    public function __unserialize(array $data): void
+    {
+        throw new \LogicException('Database stores must not be unserialized.');
+    }
+}

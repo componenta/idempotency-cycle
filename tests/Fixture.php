@@ -1,0 +1,96 @@
+<?php
+declare(strict_types=1);
+
+namespace Componenta\Idempotency\Cycle\Tests;
+
+use Componenta\Idempotency\Cycle\{PostgresStore, Schema};
+use Cycle\Database\Config\Postgres\DsnConnectionConfig;
+use Cycle\Database\Config\PostgresDriverConfig;
+use Cycle\Database\Database;
+use Cycle\Database\DatabaseInterface;
+use Cycle\Database\Driver\DriverInterface;
+use Cycle\Database\Driver\Postgres\PostgresDriver;
+
+final class Fixture
+{
+    public readonly string $schema;
+    private readonly DatabaseInterface $admin;
+    /** @var list<DatabaseInterface> */
+    private array $databases = [];
+
+    public function __construct()
+    {
+        $this->schema = 'idempotency_test_' . bin2hex(random_bytes(8));
+        $this->admin = self::database('public');
+        $this->admin->getDriver(DatabaseInterface::WRITE)->execute('CREATE SCHEMA "' . $this->schema . '"');
+        try {
+            Schema::install($this->admin, $this->schema);
+        } catch (\Throwable $e) {
+            $this->close();
+            throw $e;
+        }
+    }
+
+    public static function database(string $schema): DatabaseInterface
+    {
+        $dsn = getenv('IDEMPOTENCY_TEST_DSN');
+        if ($dsn === false || $dsn === '') {
+            throw new \RuntimeException('Set IDEMPOTENCY_TEST_DSN to an isolated PostgreSQL test database.');
+        }
+        $password = getenv('IDEMPOTENCY_TEST_PASSWORD');
+        $driver = PostgresDriver::create(new PostgresDriverConfig(
+            connection: new DsnConnectionConfig(
+                dsn: $dsn,
+                user: (string) (getenv('IDEMPOTENCY_TEST_USER') ?: 'idempotency_test'),
+                password: $password === false ? null : $password,
+            ),
+            schema: $schema,
+            reconnect: false,
+        ));
+        return new Database('idempotency-tests', '', $driver);
+    }
+
+    public function connection(): DatabaseInterface
+    {
+        return $this->databases[] = self::database($this->schema);
+    }
+
+    public function store(int $maxPayloadBytes = 16777216): PostgresStore
+    {
+        return new PostgresStore($this->connection(), $this->schema, 5000, $maxPayloadBytes);
+    }
+
+    public function table(string $name = 'idempotency_records'): string
+    {
+        return '"' . $this->schema . '"."' . $name . '"';
+    }
+
+    public function driver(): DriverInterface
+    {
+        return $this->admin->getDriver(DatabaseInterface::WRITE);
+    }
+
+    /** Advance only the test installation's logical clock; no timing-sensitive sleeps. */
+    public function advance(int $seconds): void
+    {
+        $clock = $this->table('idempotency_clock');
+        $this->driver()->execute("UPDATE $clock SET observed =
+            greatest(observed, floor(extract(epoch FROM clock_timestamp()))::bigint) + :seconds", ['seconds' => $seconds]);
+    }
+
+    public function close(): void
+    {
+        foreach ($this->databases as $database) {
+            $driver = $database->getDriver(DatabaseInterface::WRITE);
+            if ($driver->getTransactionLevel() > 0) {
+                $driver->rollbackTransaction();
+            }
+            $driver->disconnect();
+        }
+        try {
+            $this->driver()->execute('DROP SCHEMA "' . $this->schema . '" CASCADE');
+        } finally {
+            $this->driver()->disconnect();
+        }
+    }
+}

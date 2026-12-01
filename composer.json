@@ -1,0 +1,44 @@
+{
+    "name": "componenta/idempotency-cycle",
+    "description": "Durable PostgreSQL idempotency store using Cycle Database",
+    "type": "library",
+    "license": "MIT",
+    "require": {
+        "php": "^8.4",
+        "php-64bit": "^8.4",
+        "ext-pdo_pgsql": "*",
+        "componenta/idempotency": "dev-main",
+        "cycle/database": "^2.24"
+    },
+    "require-dev": {
+        "phpunit/phpunit": "^12.0",
+        "phpstan/phpstan": "^2.1"
+    },
+    "repositories": [
+        {
+            "type": "vcs",
+            "url": "https://github.com/componenta/idempotency.git"
+        }
+    ],
+    "autoload": {
+        "psr-4": {
+            "Componenta\\Idempotency\\Cycle\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Componenta\\Idempotency\\Cycle\\Tests\\": "tests/"
+        }
+    },
+    "scripts": {
+        "test": "phpunit",
+        "analyse": "phpstan analyse --no-progress",
+        "check": [
+            "@test",
+            "@analyse"
+        ]
+    },
+    "config": {
+        "sort-packages": true
+    }
+}

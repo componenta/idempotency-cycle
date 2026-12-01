@@ -1,0 +1,99 @@
+# Componenta Idempotency — Cycle Database
+
+Persistent PostgreSQL implementation of the four storage capabilities in
+[componenta/idempotency](https://github.com/componenta/idempotency).
+PHP 8.4+ (64-bit), PDO PostgreSQL, Cycle Database 2.24+, PostgreSQL 16+.
+
+## Installation
+
+The core is currently consumed from its development branch. Until a stable core
+release is available, the application's root Composer configuration must allow it:
+
+```sh
+composer config repositories.idempotency vcs https://github.com/componenta/idempotency.git
+composer config repositories.idempotency-cycle vcs https://github.com/componenta/idempotency-cycle.git
+composer require componenta/idempotency-cycle:dev-main componenta/idempotency:dev-main
+```
+
+Create a dedicated database schema in a migration, then install the tables once:
+
+```php
+use Componenta\Idempotency\Cycle\{Schema, PostgresStore};
+use Componenta\Idempotency\{Executor, Policy, Request};
+
+// $database is a configured Cycle DatabaseInterface (write driver).
+Schema::install($database, 'idempotency');
+$store = new PostgresStore($database, 'idempotency');
+$executor = new Executor($store, new Policy(30, 86400));
+$request = Request::fromPayload('tenant:42:orders', 'operation-123', '{"sku":"A42"}');
+$result = $executor->execute($request, static fn (): string => 'saved result');
+```
+
+Installation is explicit, transactional and fails if the tables already exist.
+The schema must exist and its name must be lowercase ASCII, 1–63 bytes, starting
+with a letter or underscore. The default schema is public; use a dedicated schema
+in production. Cycle table prefixes are deliberately not applied.
+
+## Semantics
+
+- All four core interfaces are implemented: StoreInterface, RecoveryStoreInterface,
+  UnknownAttemptProviderInterface, PrunableStoreInterface.
+- Scope, key and payload are binary-safe PostgreSQL bytea, with no text collation
+  or Unicode normalization. Fingerprints and attempt IDs retain core semantics.
+- Every acquisition generates a new 128-bit attempt ID and 256-bit owner token.
+  Only the SHA-256 hash of the token is persisted.
+- Expiry of an active lease is logically Unknown, never an automatic retry.
+  A matching owner can settle after expiry; recovery requires the exact unknown
+  attempt. Terminal transitions invalidate the token and begin retention.
+- Cleanup removes only expired terminal rows, within the supplied positive limit.
+  Unknown discovery is ordered by binary scope and key, with an exclusive cursor.
+- Each operation samples PostgreSQL time after locking a persistent clock row.
+  Its committed high-water mark prevents observed expiry from reviving on clock
+  rollback, including across worker restarts. A forward jump can shorten deadlines.
+- The clock row also provides a simple, global serialization point per schema.
+  Transactions are short; application callbacks run outside them. This is a
+  correctness-first implementation, not a high-throughput partitioned store.
+  All workers sharing an identity must use the same schema; benchmark contention.
+
+The adapter uses the physical write driver, never a read replica. Configure
+Cycle reconnect=false and do not share an actively used connection with another
+fiber or transaction. Ordinary methods reject an existing transaction. A
+successful result is returned only after the driver confirms commit and PostgreSQL
+reports the exact transaction ID committed on the original backend (`pg_xact_status`). An uncertain
+commit or rollback raises StoreException; discard the adapter and its physical
+connection, then inspect on a fresh connection. Do not retry an uncertain
+external operation simply because a lease expired.
+
+Transactions set local statement_timeout, lock_timeout, and synchronous_commit=on
+(preserving remote_apply). They use READ COMMITTED and a local safe search path.
+The default timeout is 5000 ms; it does not cover the post-commit confirmation
+query or end-to-end network time. Configure driver-level timeouts as appropriate. Durable
+PostgreSQL configuration (including fsync), backups, failover guarantees and
+exclusive table ownership remain operator responsibilities. Never write directly
+to the adapter tables or reset the clock row. Restrict recovery and cleanup
+to trusted callers. Authentication and authorization must precede replay.
+
+The constructor's maxPayloadBytes bounds each newly stored result (default
+16 MiB, configurable from 0 to 64 MiB). Oversized results fail without settlement.
+This is not a total storage quota. Set retention and schedule bounded cleanup.
+No eviction of unresolved attempts occurs. Sensitive payloads, identifiers and
+driver errors may contain private data: do not log SQL parameters or raw errors.
+
+This adapter does not provide a business-transaction profile or exactly-once
+external effects. Use a downstream stable idempotency key and reconciliation.
+See the [normative contract](https://github.com/componenta/idempotency/blob/main/docs/contract.md).
+
+## Development
+
+```sh
+composer install
+IDEMPOTENCY_TEST_DSN='pgsql:host=127.0.0.1;port=5432;dbname=idempotency_test' \
+IDEMPOTENCY_TEST_USER=idempotency_test IDEMPOTENCY_TEST_PASSWORD=test composer test
+composer analyse
+```
+
+Tests require a disposable PostgreSQL database and permission to create/drop
+randomly named schemas. Never point them at production. CI provisions a database
+and runs the integration suite; no in-memory substitutes are used.
+
+MIT.

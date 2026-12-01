@@ -1,0 +1,74 @@
+<?php
+declare(strict_types=1);
+
+namespace Componenta\Idempotency\Cycle\Internal;
+
+use Componenta\Idempotency\{Attempt, Claim, Completed, Conflict, InProgress, Request, Retryable, StoreException, Unknown};
+
+/** @internal Immutable snapshot of the locked store row. */
+final readonly class Record
+{
+    private function __construct(
+        public Attempt $attempt,
+        public string $state,
+        public int $deadline,
+        public int $leaseSeconds,
+        public int $retentionSeconds,
+        #[\SensitiveParameter] private ?string $tokenHash,
+        #[\SensitiveParameter] private ?string $payload,
+    ) {}
+
+    /** @param array<string, mixed> $row */
+    public static function fromRow(Request $identity, #[\SensitiveParameter] array $row): self
+    {
+        $attempt = new Attempt(new Request($identity->scope, $identity->key, Connection::string($row['fingerprint'] ?? null)),
+            Connection::string($row['attempt'] ?? null));
+        $state = Connection::string($row['state'] ?? null);
+        $token = $row['token_hash'] ?? null;
+        $encoded = $row['payload'] ?? null;
+        $payload = $encoded === null ? null : base64_decode(Connection::string($encoded), true);
+        if ($payload === false || ($token !== null && !is_string($token))) {
+            throw new StoreException('Invalid idempotency record encoding.');
+        }
+        return new self($attempt, $state, Connection::integer($row['deadline'] ?? null),
+            Connection::integer($row['lease_seconds'] ?? null), Connection::integer($row['retention_seconds'] ?? null), $token, $payload);
+    }
+
+    public function expired(int $now): bool
+    {
+        return ($this->state === 'completed' || $this->state === 'retryable') && $now >= $this->deadline;
+    }
+
+    public function unknown(int $now): bool
+    {
+        return $this->state === 'unknown' || ($this->state === 'active' && $now >= $this->deadline);
+    }
+
+    public function matches(Attempt $attempt): bool
+    {
+        return $this->attempt->id === $attempt->id
+            && hash_equals($this->attempt->request->fingerprint, $attempt->request->fingerprint);
+    }
+
+    public function owned(#[\SensitiveParameter] Claim $claim): bool
+    {
+        return ($this->state === 'active' || $this->state === 'unknown') && $this->matches($claim->attempt)
+            && $this->tokenHash !== null && hash_equals($this->tokenHash, hash('sha256', $claim->token()));
+    }
+
+    public function status(Request $request, int $now): InProgress|Unknown|Completed|Conflict|Retryable
+    {
+        if (!hash_equals($this->attempt->request->fingerprint, $request->fingerprint)) {
+            return Conflict::FingerprintMismatch;
+        }
+        if ($this->unknown($now)) {
+            return new Unknown($this->attempt);
+        }
+        return match ($this->state) {
+            'active' => new InProgress($this->deadline),
+            'completed' => new Completed($this->payload ?? throw new StoreException('Missing stored result.'), $this->deadline),
+            'retryable' => new Retryable($this->deadline),
+            default => throw new StoreException('Invalid idempotency state.'),
+        };
+    }
+}

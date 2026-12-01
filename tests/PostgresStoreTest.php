@@ -1,0 +1,294 @@
+<?php
+declare(strict_types=1);
+
+namespace Componenta\Idempotency\Cycle\Tests;
+
+use Componenta\Idempotency\{Attempt, Claim, Completed, Conflict, Executor, InProgress, Policy, Request, Retryable, StoreException, Unknown};
+use Componenta\Idempotency\Cycle\{PostgresStore, Schema};
+use Cycle\Database\DatabaseInterface;
+use PHPUnit\Framework\TestCase;
+
+final class PostgresStoreTest extends TestCase
+{
+    private Fixture $fixture;
+    private Policy $policy;
+
+    protected function setUp(): void
+    {
+        $this->fixture = new Fixture();
+        $this->policy = new Policy(60, 120);
+    }
+
+    protected function tearDown(): void
+    {
+        $this->fixture->close();
+    }
+
+    public function testDurableReplayAndConflictAreBinaryExact(): void
+    {
+        $a = $this->fixture->store();
+        $b = $this->fixture->store();
+        $request = Request::fromPayload("\0\xffScope", "a\0\x80", 'body');
+        $claim = $a->acquire($request, $this->policy);
+        self::assertInstanceOf(Claim::class, $claim);
+        self::assertInstanceOf(InProgress::class, $b->acquire($request, new Policy(1, 1)));
+        $payload = "\x00\xff\r\n" . random_bytes(100);
+        self::assertTrue($a->complete($claim, $payload));
+        $result = $b->acquire($request, $this->policy);
+        self::assertInstanceOf(Completed::class, $result);
+        self::assertSame($payload, $result->payload);
+        self::assertSame(Conflict::FingerprintMismatch, $b->acquire(
+            Request::fromPayload($request->scope, $request->key, 'different'), $this->policy));
+        self::assertInstanceOf(Claim::class, $b->acquire(
+            Request::fromPayload("\0\xffscope", $request->key, 'body'), $this->policy));
+        self::assertFalse($a->complete($claim, 'overwrite'));
+        self::assertFalse($a->renew($claim));
+        self::assertFalse($a->abandon($claim));
+        self::assertFalse($a->markUnknown($claim));
+        self::assertFalse($b->resolveCompleted($claim->attempt, 'overwrite'));
+        self::assertFalse($b->resolveRetryable($claim->attempt));
+    }
+
+    public function testExecutorDoesNotInvokeCallbackOnReplay(): void
+    {
+        $request = Request::fromPayload('orders', 'id', 'body');
+        $executions = 0;
+        $callback = static function () use (&$executions): string {
+            ++$executions;
+            return '';
+        };
+        $first = new Executor($this->fixture->store(), $this->policy);
+        $second = new Executor($this->fixture->store(), $this->policy);
+        self::assertSame('', $first->execute($request, $callback));
+        self::assertSame('', $second->execute($request, $callback));
+        self::assertSame(1, $executions);
+    }
+
+    public function testExpiryNeverGrantsOwnershipAndOriginalOwnerCanComplete(): void
+    {
+        $a = $this->fixture->store();
+        $request = Request::fromPayload('scope', 'expired', 'body');
+        $claim = $a->acquire($request, $this->policy);
+        self::assertInstanceOf(Claim::class, $claim);
+        $this->fixture->advance(60);
+        $b = $this->fixture->store();
+        $unknown = $b->acquire($request, $this->policy);
+        self::assertInstanceOf(Unknown::class, $unknown);
+        self::assertSame($claim->attempt->id, $unknown->attempt->id);
+        self::assertFalse($b->renew($claim));
+        self::assertSame(0, $b->pruneExpired());
+        self::assertInstanceOf(Unknown::class, $this->fixture->store()->inspect($request));
+        self::assertTrue($a->complete($claim, 'late'));
+        self::assertFalse($b->resolveRetryable($claim->attempt));
+        $result = $b->inspect($request);
+        self::assertInstanceOf(Completed::class, $result);
+        self::assertSame('late', $result->payload);
+        $this->fixture->advance(120);
+        self::assertNull($a->inspect($request));
+        $new = $b->acquire(Request::fromPayload('scope', 'expired', 'changed'), $this->policy);
+        self::assertInstanceOf(Claim::class, $new);
+        self::assertNotSame($claim->attempt->id, $new->attempt->id);
+        self::assertFalse($a->complete($claim, 'old'));
+    }
+
+    public function testRecoveryAndOwnershipAreExact(): void
+    {
+        $a = $this->fixture->store();
+        $b = $this->fixture->store();
+        $request = Request::fromPayload('scope', 'recover', 'body');
+        $claim = $a->acquire($request, $this->policy);
+        self::assertInstanceOf(Claim::class, $claim);
+        $forged = new Claim($claim->attempt, str_repeat('0', 64));
+        self::assertFalse($b->markUnknown($forged));
+        self::assertFalse($b->renew($forged));
+        self::assertFalse($b->complete($forged, 'bad'));
+        self::assertFalse($b->abandon($forged));
+        self::assertFalse($b->resolveRetryable($claim->attempt));
+        self::assertTrue($a->markUnknown($claim));
+        self::assertTrue($a->markUnknown($claim));
+        self::assertFalse($a->renew($claim));
+        $different = new Attempt(Request::fromPayload('scope', 'recover', 'different'), $claim->attempt->id);
+        self::assertFalse($b->resolveCompleted($different, 'bad'));
+        self::assertTrue($b->resolveRetryable($claim->attempt));
+        self::assertInstanceOf(Retryable::class, $a->inspect($request));
+        self::assertSame(Conflict::FingerprintMismatch, $a->acquire($different->request, $this->policy));
+        $next = $b->acquire($request, $this->policy);
+        self::assertInstanceOf(Claim::class, $next);
+        self::assertNotSame($claim->attempt->id, $next->attempt->id);
+        self::assertNotSame($claim->token(), $next->token());
+        self::assertFalse($a->abandon($claim));
+        self::assertFalse($a->resolveRetryable($claim->attempt));
+        self::assertTrue($b->markUnknown($next));
+        self::assertTrue($a->resolveCompleted($next->attempt, "\0"));
+        $result = $b->inspect($request);
+        self::assertInstanceOf(Completed::class, $result);
+        self::assertSame("\0", $result->payload);
+        self::assertFalse($b->complete($next, 'stale'));
+    }
+
+    public function testRenewalUsesCapturedPolicyAndAbandonStartsRetention(): void
+    {
+        $store = $this->fixture->store();
+        $request = Request::fromPayload('scope', 'renew', 'body');
+        $claim = $store->acquire($request, $this->policy);
+        self::assertInstanceOf(Claim::class, $claim);
+        $before = $store->acquire($request, new Policy(1, 1));
+        self::assertInstanceOf(InProgress::class, $before);
+        $this->fixture->advance(30);
+        self::assertTrue($store->renew($claim));
+        $after = $store->inspect($request);
+        self::assertInstanceOf(InProgress::class, $after);
+        self::assertGreaterThanOrEqual($before->leaseUntil + 30, $after->leaseUntil);
+        self::assertTrue($store->abandon($claim));
+        $retryable = $store->inspect($request);
+        self::assertInstanceOf(Retryable::class, $retryable);
+        $this->fixture->advance(120);
+        self::assertNull($store->inspect($request));
+    }
+
+    public function testDiscoveryAndPruneRespectBinaryCursorAndLimits(): void
+    {
+        $store = $this->fixture->store();
+        $requests = [];
+        foreach (["\xff", "a", "\0", "aa", "a\0"] as $scope) {
+            $request = Request::fromPayload($scope, "\0", 'body');
+            $requests[] = $request;
+            $claim = $store->acquire($request, $this->policy);
+            self::assertInstanceOf(Claim::class, $claim);
+        }
+        $terminal = $store->acquire(Request::fromPayload('terminal', '1', 'body'), $this->policy);
+        $retryable = $store->acquire(Request::fromPayload('terminal', '2', 'body'), $this->policy);
+        self::assertInstanceOf(Claim::class, $terminal);
+        self::assertInstanceOf(Claim::class, $retryable);
+        self::assertTrue($store->complete($terminal, 'value'));
+        self::assertTrue($store->abandon($retryable));
+        $this->fixture->advance(120);
+        $page1 = $store->findUnknown(2);
+        self::assertSame(["\0", 'a'], array_map(static fn (Attempt $a): string => $a->request->scope, $page1));
+        $cursor = Request::fromPayload($page1[1]->request->scope, $page1[1]->request->key, 'ignored fingerprint');
+        $page2 = $store->findUnknown(10, $cursor);
+        self::assertSame(["a\0", 'aa', "\xff"], array_map(static fn (Attempt $a): string => $a->request->scope, $page2));
+        self::assertSame([], $store->findUnknown(1, $page2[2]->request));
+        self::assertSame(1, $store->pruneExpired(1));
+        self::assertSame(1, $store->pruneExpired(10));
+        self::assertSame(0, $store->pruneExpired(10));
+        self::assertCount(5, $store->findUnknown());
+        foreach ($requests as $request) {
+            self::assertInstanceOf(Unknown::class, $store->inspect($request));
+        }
+    }
+
+    public function testPayloadLimitFailureLeavesClaimUnsettled(): void
+    {
+        $store = $this->fixture->store(2);
+        $request = Request::fromPayload('scope', 'limit', 'body');
+        $claim = $store->acquire($request, $this->policy);
+        self::assertInstanceOf(Claim::class, $claim);
+        try {
+            $store->complete($claim, 'abc');
+            self::fail('Oversized payload was accepted.');
+        } catch (StoreException) {
+            self::assertInstanceOf(InProgress::class, $store->inspect($request));
+        }
+        self::assertTrue($store->complete($claim, "a\0"));
+        $result = $store->inspect($request);
+        self::assertInstanceOf(Completed::class, $result);
+        self::assertSame("a\0", $result->payload);
+    }
+
+    public function testOverflowRollsBackWithoutAcquiring(): void
+    {
+        $store = $this->fixture->store();
+        $request = Request::fromPayload('scope', 'overflow', 'body');
+        try {
+            $store->acquire($request, new Policy(PHP_INT_MAX, 1));
+            self::fail('Overflowing deadline was accepted.');
+        } catch (StoreException) {
+            self::assertNull($store->inspect($request));
+        }
+        self::assertInstanceOf(Claim::class, $store->acquire($request, $this->policy));
+    }
+
+    public function testExistingTransactionIsNotCommittedOrRolledBackByStore(): void
+    {
+        $db = $this->fixture->connection();
+        $driver = $db->getDriver(DatabaseInterface::WRITE);
+        $store = new PostgresStore($db, $this->fixture->schema);
+        $request = Request::fromPayload('scope', 'transaction', 'body');
+        self::assertTrue($driver->beginTransaction());
+        try {
+            $store->acquire($request, $this->policy);
+            self::fail('Nested transaction was accepted.');
+        } catch (StoreException) {
+            self::assertSame(1, $driver->getTransactionLevel());
+        } finally {
+            $driver->rollbackTransaction();
+        }
+        self::assertNull($store->inspect($request));
+        self::assertInstanceOf(Claim::class, $store->acquire($request, $this->policy));
+    }
+
+    public function testInstallationDoesNotReplaceExistingData(): void
+    {
+        $store = $this->fixture->store();
+        $request = Request::fromPayload('scope', 'install', 'body');
+        $claim = $store->acquire($request, $this->policy);
+        self::assertInstanceOf(Claim::class, $claim);
+        try {
+            Schema::install($this->fixture->connection(), $this->fixture->schema);
+            self::fail('Installation unexpectedly replaced the schema.');
+        } catch (StoreException) {
+            self::assertInstanceOf(InProgress::class, $store->inspect($request));
+        }
+    }
+
+    public function testConcurrentProcessesGrantOnlyOneClaimAndRetainItAfterExit(): void
+    {
+        $processes = [];
+        try {
+            for ($i = 0; $i < 2; ++$i) {
+                $process = proc_open([PHP_BINARY, __DIR__ . '/worker.php', $this->fixture->schema],
+                    [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+                if (!is_resource($process)) {
+                    self::fail('Could not launch independent acquisition worker.');
+                }
+                $processes[] = [$process, $pipes];
+            }
+            foreach ($processes as [$process, $pipes]) {
+                fwrite($pipes[0], "go\n");
+                fclose($pipes[0]);
+            }
+            $results = [];
+            foreach ($processes as $index => [$process, $pipes]) {
+                $output = stream_get_contents($pipes[1]);
+                $error = stream_get_contents($pipes[2]);
+                fclose($pipes[1]);
+                fclose($pipes[2]);
+                $exit = proc_close($process);
+                unset($processes[$index]);
+                self::assertSame(0, $exit, (string) $error);
+                $results[] = trim((string) $output);
+            }
+            sort($results);
+            self::assertSame(['claim', 'in-progress'], $results);
+        } finally {
+            foreach ($processes as [$process, $pipes]) {
+                proc_terminate($process);
+                foreach ($pipes as $pipe) {
+                    if (is_resource($pipe)) {
+                        fclose($pipe);
+                    }
+                }
+                proc_close($process);
+            }
+        }
+        $request = Request::fromPayload('concurrency', 'same-key', 'same-body');
+        $this->fixture->advance(60);
+        $unknown = $this->fixture->store()->acquire($request, $this->policy);
+        self::assertInstanceOf(Unknown::class, $unknown);
+        self::assertTrue($this->fixture->store()->resolveCompleted($unknown->attempt, 'verified'));
+        $result = $this->fixture->store()->inspect($request);
+        self::assertInstanceOf(Completed::class, $result);
+        self::assertSame('verified', $result->payload);
+    }
+}
