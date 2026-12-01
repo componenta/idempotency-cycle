@@ -17,9 +17,13 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
         string $schema = 'public',
         int $timeoutMilliseconds = 5000,
         private readonly int $maxPayloadBytes = 16777216,
+        private readonly int $maxBatchSize = 1000,
     ) {
         if ($maxPayloadBytes < 0 || $maxPayloadBytes > 67108864) {
             throw new \InvalidArgumentException('Payload limit must be between 0 and 64 MiB.');
+        }
+        if ($maxBatchSize < 100 || $maxBatchSize > 10000) {
+            throw new \InvalidArgumentException('Batch size must be between 100 and 10000.');
         }
         $this->connection = new Connection($database, $schema, $timeoutMilliseconds);
         $this->table = $this->connection->table('idempotency_records');
@@ -128,7 +132,7 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
     #[\Override]
     public function findUnknown(int $limit = 100, ?Request $after = null): array
     {
-        self::validateLimit($limit);
+        $this->validateLimit($limit);
         return $this->connection->transaction(function () use ($limit, $after): array {
             $now = $this->connection->now();
             $cursor = $after === null ? '' : " AND (scope, operation_key) > (decode(:scope, 'hex'), decode(:key, 'hex'))";
@@ -153,7 +157,7 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
     #[\Override]
     public function pruneExpired(int $limit = 100): int
     {
-        self::validateLimit($limit);
+        $this->validateLimit($limit);
         return $this->connection->transaction(function () use ($limit): int {
             $now = $this->connection->now();
             return $this->connection->execute("DELETE FROM ONLY $this->table AS r USING (
@@ -273,10 +277,10 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
         return $now + $seconds;
     }
 
-    private static function validateLimit(int $limit): void
+    private function validateLimit(int $limit): void
     {
-        if ($limit < 1) {
-            throw new \InvalidArgumentException('Limit must be positive.');
+        if ($limit < 1 || $limit > $this->maxBatchSize) {
+            throw new \InvalidArgumentException('Limit must be positive and within the configured maximum batch size.');
         }
     }
 

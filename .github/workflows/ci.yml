@@ -32,7 +32,7 @@ jobs:
           --health-timeout 5s
           --health-retries 12
     env:
-      IDEMPOTENCY_CORE_SHA: 684852cc75e5ff067675c006a56ef08d8a6774e0
+      IDEMPOTENCY_CORE_SHA: 76fb064dada3028eb394698318989801dbb9d52e
       IDEMPOTENCY_TEST_DSN: 'pgsql:host=127.0.0.1;port=5432;dbname=idempotency_test;connect_timeout=3'
       IDEMPOTENCY_TEST_USER: idempotency_test
       IDEMPOTENCY_TEST_PASSWORD: test

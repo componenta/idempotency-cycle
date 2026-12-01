@@ -25,6 +25,37 @@ final class PostgresStoreTest extends TestCase
         $this->fixture->close();
     }
 
+    public function testAdministrativeLimitsAreRejectedWithoutTouchingRecords(): void
+    {
+        $store = new PostgresStore($this->fixture->connection(), $this->fixture->schema, maxBatchSize: 100);
+        $request = Request::fromPayload('limits', 'unknown', 'input');
+        $claim = $store->acquire($request, new Policy(60, 120));
+        self::assertInstanceOf(Claim::class, $claim);
+        self::assertTrue($store->markUnknown($claim));
+        foreach ([0, -1, 101, PHP_INT_MAX] as $limit) {
+            foreach (['findUnknown', 'pruneExpired'] as $method) {
+                try {
+                    $store->$method($limit);
+                    self::fail('Out-of-range limit was accepted.');
+                } catch (\InvalidArgumentException) {
+                    self::assertInstanceOf(Unknown::class, $store->inspect($request));
+                }
+            }
+        }
+        self::assertEquals([$claim->attempt], $store->findUnknown(100));
+        self::assertEquals([$claim->attempt], $store->findUnknown());
+        self::assertSame(0, $store->pruneExpired(100));
+        self::assertSame(0, $store->pruneExpired());
+        foreach ([99, 10001, PHP_INT_MAX] as $maximum) {
+            try {
+                new PostgresStore($this->fixture->connection(), $this->fixture->schema, maxBatchSize: $maximum);
+                self::fail('Out-of-range batch size was accepted.');
+            } catch (\InvalidArgumentException) {
+                self::assertInstanceOf(Unknown::class, $store->inspect($request));
+            }
+        }
+    }
+
     public function testDurableReplayAndConflictAreBinaryExact(): void
     {
         $a = $this->fixture->store();

@@ -85,6 +85,10 @@ to trusted callers. Authentication and authorization must precede replay.
 The constructor's maxPayloadBytes bounds each newly stored result (default
 16 MiB, configurable from 0 to 64 MiB). Oversized results fail without settlement.
 This is not a total storage quota. Set retention and schedule bounded cleanup.
+`maxBatchSize` (default 1000, configurable from 100 to 10000) bounds both
+administrative operations. A non-positive or larger limit throws
+`InvalidArgumentException` before opening a transaction; it is never clamped.
+Use exclusive cursors for discovery and repeated bounded cleanup calls.
 No eviction of unresolved attempts occurs. Sensitive payloads, identifiers and
 driver errors may contain private data: do not log SQL parameters or raw errors.
 
