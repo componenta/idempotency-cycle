@@ -30,8 +30,21 @@ final readonly class Record
         if ($payload === false || ($token !== null && !is_string($token))) {
             throw new StoreException('Invalid idempotency record encoding.');
         }
-        return new self($attempt, $state, Connection::integer($row['deadline'] ?? null),
-            Connection::integer($row['lease_seconds'] ?? null), Connection::integer($row['retention_seconds'] ?? null), $token, $payload);
+        $deadline = Connection::integer($row['deadline'] ?? null);
+        $lease = Connection::integer($row['lease_seconds'] ?? null);
+        $retention = Connection::integer($row['retention_seconds'] ?? null);
+        // The installed schema also enforces these invariants. Reject a corrupt
+        // projection before it can shorten retention or authorize a replacement.
+        if ($lease < 1 || $retention < 1) {
+            throw new StoreException('Invalid stored idempotency policy.');
+        }
+        if (!in_array($state, ['active', 'unknown', 'completed', 'retryable'], true)) {
+            throw new StoreException('Invalid idempotency state.');
+        }
+        if ($token !== null && preg_match('/\A[0-9a-f]{64}\z/', $token) !== 1) {
+            throw new StoreException('Invalid stored ownership hash.');
+        }
+        return new self($attempt, $state, $deadline, $lease, $retention, $token, $payload);
     }
 
     /** @return array{state:string,deadline:int} */

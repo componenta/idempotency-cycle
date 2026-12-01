@@ -487,6 +487,51 @@ final class PostgresStoreTest extends TestCase
         }
     }
 
+    public function testInvalidStoredRetentionFailsClosedWithoutSettlingOrReacquiring(): void
+    {
+        $this->fixture->advance(86400);
+        $store = $this->fixture->store();
+        $request = Request::fromPayload('corrupt-record', 'policy', 'input');
+        $claim = $store->acquire($request, new Policy(60, 120));
+        self::assertInstanceOf(Claim::class, $claim);
+
+        // Deliberately break a CHECK in the isolated fixture. Such schema
+        // changes are unsupported, but an invalid policy must fail closed
+        // rather than complete with an immediately expired result.
+        $table = $this->fixture->table();
+        $this->fixture->driver()->execute("ALTER TABLE $table DROP CONSTRAINT idempotency_records_retention_seconds_check");
+        self::assertSame(1, $this->fixture->driver()->execute("UPDATE $table SET retention_seconds = 0"));
+        $calls = 0;
+        foreach ([
+            static fn () => $store->complete($claim, 'result'),
+            static fn () => $store->abandon($claim),
+            static fn () => $store->inspect($request),
+            static function () use ($store, $request, &$calls): string {
+                return (new Executor($store, new Policy(60, 120)))->execute(
+                    $request,
+                    static function () use (&$calls): string {
+                        ++$calls;
+                        return 'must not run';
+                    },
+                );
+            },
+        ] as $operation) {
+            try {
+                $operation();
+                self::fail('Corrupt stored retention was accepted.');
+            } catch (StoreException $error) {
+                self::assertStringContainsString('Invalid stored idempotency policy', $error->getMessage());
+            }
+        }
+        self::assertSame(0, $calls);
+        self::assertSame(1, $this->fixture->driver()->execute("UPDATE $table SET retention_seconds = 120"));
+        self::assertInstanceOf(InProgress::class, $store->inspect($request));
+        self::assertTrue($store->complete($claim, 'verified'));
+        $result = $store->inspect($request);
+        self::assertInstanceOf(Completed::class, $result);
+        self::assertSame('verified', $result->payload);
+    }
+
     public function testClockPersistsTheAuthoritativeSampleBeforeReturningClaim(): void
     {
         $clock = $this->fixture->table('idempotency_clock');

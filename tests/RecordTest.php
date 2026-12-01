@@ -155,6 +155,16 @@ final class RecordTest extends TestCase
             'noncanonical lease' => ['lease_seconds' => '01'],
             'fractional retention' => ['retention_seconds' => '1.5'],
             'out of range deadline' => ['deadline' => (string) PHP_INT_MAX . '0'],
+            'zero lease' => ['lease_seconds' => 0],
+            'negative lease' => ['lease_seconds' => -1],
+            'zero retention' => ['retention_seconds' => '0'],
+            'negative retention' => ['retention_seconds' => '-1'],
+            'unknown state label' => ['state' => 'invalid'],
+            'empty ownership hash' => ['token_hash' => ''],
+            'uppercase ownership hash' => ['token_hash' => str_repeat('A', 64)],
+            'invalid ownership hash' => ['token_hash' => str_repeat('g', 64)],
+            'short ownership hash' => ['token_hash' => str_repeat('a', 63)],
+            'long ownership hash' => ['token_hash' => str_repeat('a', 65)],
         ] as $name => $override) {
             yield $name => [array_replace(self::row(), $override)];
         }

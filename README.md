@@ -168,6 +168,10 @@ a randomly created test schema and must never target a production database.
 
 ## Storage safety requirements
 
+Stored record projections also validate state, positive lease/retention values,
+and the syntax of any loaded ownership hash before use. This is a fail-closed
+defense in depth, not support for arbitrary schema changes or database corruption.
+
 System schemas (including `pg_temp`) are rejected. The adapter checks both tables
 are ordinary permanent logged relations without inheritance parents or children,
 triggers or rewrite rules under relation locks. The catalog guard rejects all
