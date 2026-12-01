@@ -270,12 +270,14 @@ final class Connection
         $relations = $this->one("SELECT count(*) AS total FROM pg_catalog.pg_class AS r
             WHERE r.oid IN (CAST(:clock AS pg_catalog.regclass), CAST(:records AS pg_catalog.regclass))
                 AND r.relkind = 'r' AND r.relpersistence = 'p'
+                AND NOT r.relrowsecurity AND NOT r.relforcerowsecurity
+                AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_policy AS p WHERE p.polrelid = r.oid)
                 AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits AS i WHERE i.inhrelid = r.oid)
                 AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits AS i WHERE i.inhparent = r.oid)
                 AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger AS t WHERE t.tgrelid = r.oid)
                 AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite AS w WHERE w.ev_class = r.oid)", ['clock' => $table, 'records' => $records]);
         if (self::integer($relations['total'] ?? null) !== 2) {
-            throw new StoreException('Idempotency requires two permanent, logged PostgreSQL tables without inheritance, triggers or rewrite rules.');
+            throw new StoreException('Idempotency requires two permanent, logged PostgreSQL tables without inheritance, triggers or rewrite rules, row-level security or policies.');
         }
         // The volatile clock expression is evaluated on the row delivered by the locked CTE,
         // not before waiting for its lock. Keep the existing tuple if time has not advanced.

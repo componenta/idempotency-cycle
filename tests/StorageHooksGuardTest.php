@@ -9,6 +9,72 @@ use PHPUnit\Framework\TestCase;
 
 final class StorageHooksGuardTest extends TestCase
 {
+    /** @return iterable<string,array{string,string}> */
+    public static function rowSecurityConfigurations(): iterable
+    {
+        foreach (['idempotency_clock', 'idempotency_records'] as $table) {
+            yield "$table enabled RLS" => [$table, 'enabled'];
+            yield "$table forced RLS" => [$table, 'forced'];
+            yield "$table dormant policy" => [$table, 'policy'];
+        }
+    }
+
+    #[DataProvider('rowSecurityConfigurations')]
+    public function testUnsupportedRowSecurityFailsClosedWithoutDependingOnRoleBypass(
+        string $tableName,
+        string $configuration,
+    ): void {
+        $fixture = new Fixture();
+        try {
+            $store = $fixture->store();
+            $policy = new Policy(60, 120);
+            $retained = Request::fromPayload('schema', 'retained', 'body');
+            $new = Request::fromPayload('schema', 'new', 'body');
+            $claim = $store->acquire($retained, $policy);
+            self::assertInstanceOf(Claim::class, $claim);
+            self::assertTrue($store->complete($claim, 'saved result'));
+            $table = $fixture->table($tableName);
+            $driver = $fixture->driver();
+            if ($configuration === 'policy') {
+                // A policy is unsupported even if row-level security is off.
+                $driver->execute("CREATE POLICY guard_probe ON $table USING (false)");
+            } elseif ($configuration === 'forced') {
+                $driver->execute("ALTER TABLE $table FORCE ROW LEVEL SECURITY");
+            } else {
+                $driver->execute("ALTER TABLE $table ENABLE ROW LEVEL SECURITY");
+            }
+
+            $calls = 0;
+            $executor = new Executor($store, $policy);
+            foreach ([$retained, $new] as $request) {
+                try {
+                    $executor->execute($request, static function () use (&$calls): string {
+                        ++$calls;
+                        return 'must not run';
+                    });
+                    self::fail('Unsupported row security was accepted.');
+                } catch (StoreException $error) {
+                    self::assertStringContainsString('row-level security or policies', $error->getMessage());
+                }
+            }
+            self::assertSame(0, $calls);
+            if ($configuration === 'policy') {
+                $driver->execute("DROP POLICY guard_probe ON $table");
+            } elseif ($configuration === 'forced') {
+                $driver->execute("ALTER TABLE $table NO FORCE ROW LEVEL SECURITY");
+            } else {
+                $driver->execute("ALTER TABLE $table DISABLE ROW LEVEL SECURITY");
+            }
+            $result = $store->inspect($retained);
+            self::assertInstanceOf(Completed::class, $result);
+            self::assertSame('saved result', $result->payload);
+            self::assertNull($store->inspect($new));
+            self::assertInstanceOf(Claim::class, $store->acquire($new, $policy));
+        } finally {
+            $fixture->close();
+        }
+    }
+
     /** @return iterable<string,array{string,string,bool}> */
     public static function hooks(): iterable
     {

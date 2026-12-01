@@ -174,8 +174,9 @@ defense in depth, not support for arbitrary schema changes or database corruptio
 
 System schemas (including `pg_temp`) are rejected. The adapter checks both tables
 are ordinary permanent logged relations without inheritance parents or children,
-triggers or rewrite rules under relation locks. The catalog guard rejects all
-triggers and rules, including disabled ones; changing the behavior of these
+triggers, rewrite rules, or row-level security under relation locks. The catalog
+guard rejects all triggers, rules and policies, including dormant ones, and any
+relation with enabled or forced row-level security. Changing the behavior of these
 physical tables is unsupported. The locking, read, update and delete statements explicitly
 target the physical tables with `ONLY`; inherited rows must not participate.
 It rejects
