@@ -242,6 +242,79 @@ final class PostgresStoreTest extends TestCase
         }
     }
 
+    public function testClockDoesNotRewriteItsTupleWhenTimeHasNotAdvanced(): void
+    {
+        $this->fixture->advance(3600);
+        $clock = $this->fixture->table('idempotency_clock');
+        $read = function () use ($clock): array {
+            $statement = $this->fixture->driver()->query("SELECT observed, xmin::text AS version FROM $clock");
+            try {
+                $row = $statement->fetch();
+                self::assertIsArray($row);
+                return $row;
+            } finally {
+                $statement->close();
+            }
+        };
+        $before = $read();
+        $store = $this->fixture->store();
+        $request = Request::fromPayload('clock', 'stable-second', 'body');
+        self::assertInstanceOf(Claim::class, $store->acquire($request, $this->policy));
+        self::assertInstanceOf(InProgress::class, $store->inspect($request));
+        self::assertSame($before, $read());
+    }
+
+    public function testUnloggedRecordsFailClosed(): void
+    {
+        $table = $this->fixture->table();
+        $this->fixture->driver()->execute("ALTER TABLE $table SET UNLOGGED");
+        $store = $this->fixture->store();
+        $request = Request::fromPayload('durability', 'unlogged-records', 'body');
+        $this->expectException(StoreException::class);
+        $store->acquire($request, $this->policy);
+    }
+
+    public function testUnloggedClockFailsClosed(): void
+    {
+        $table = $this->fixture->table('idempotency_clock');
+        $this->fixture->driver()->execute("ALTER TABLE $table SET UNLOGGED");
+        $store = $this->fixture->store();
+        $request = Request::fromPayload('durability', 'unlogged-clock', 'body');
+        $this->expectException(StoreException::class);
+        $store->acquire($request, $this->policy);
+    }
+
+    public function testSystemSchemasAreRejectedBeforeInstallation(): void
+    {
+        foreach (['pg_temp', 'pg_temp_123', 'pg_catalog', 'information_schema'] as $schema) {
+            try {
+                Schema::install($this->fixture->connection(), $schema);
+                self::fail('A system schema was accepted.');
+            } catch (\InvalidArgumentException $e) {
+                self::assertStringContainsString('non-system', $e->getMessage());
+            }
+        }
+    }
+
+    public function testExistingReplaySurvivesReducedWritePayloadLimit(): void
+    {
+        $request = Request::fromPayload('scope', 'replay-with-new-limit', 'body');
+        $original = $this->fixture->store();
+        $claim = $original->acquire($request, $this->policy);
+        self::assertInstanceOf(Claim::class, $claim);
+        $payload = random_bytes(131072);
+        self::assertTrue($original->complete($claim, $payload));
+        $small = $this->fixture->store(0);
+        self::assertSame(Conflict::FingerprintMismatch, $small->acquire(
+            Request::fromPayload($request->scope, $request->key, 'different'), $this->policy));
+        self::assertFalse($small->complete($claim, 'forbidden'));
+        $result = $small->acquire($request, $this->policy);
+        self::assertInstanceOf(Completed::class, $result);
+        self::assertSame($payload, $result->payload);
+        $this->fixture->advance(120);
+        self::assertNull($small->inspect($request));
+    }
+
     public function testConcurrentProcessesGrantOnlyOneClaimAndRetainItAfterExit(): void
     {
         $processes = [];

@@ -11,15 +11,20 @@ use Cycle\Database\Driver\DriverInterface;
 final class Connection
 {
     private readonly DriverInterface $driver;
-    private bool $unusable = false;
+    /** @var \WeakMap<DriverInterface, true>|null */
+    private static ?\WeakMap $unusableDrivers = null;
+
+    /** @var \WeakMap<DriverInterface, true>|null */
+    private static ?\WeakMap $activeDrivers = null;
 
     public function __construct(
         DatabaseInterface $database,
         private readonly string $schema,
         private readonly int $timeoutMilliseconds,
     ) {
-        if (preg_match('/\A[a-z_][a-z0-9_]{0,62}\z/', $schema) !== 1) {
-            throw new \InvalidArgumentException('Use an explicit lowercase ASCII PostgreSQL schema name.');
+        if (preg_match('/\A[a-z_][a-z0-9_]{0,62}\z/', $schema) !== 1
+            || str_starts_with($schema, 'pg_') || $schema === 'information_schema') {
+            throw new \InvalidArgumentException('Use an explicit non-system lowercase ASCII PostgreSQL schema name.');
         }
         if ($timeoutMilliseconds < 1 || $timeoutMilliseconds > 2147483647) {
             throw new \InvalidArgumentException('Invalid PostgreSQL timeout.');
@@ -40,9 +45,15 @@ final class Connection
      */
     public function transaction(callable $operation): mixed
     {
-        if ($this->unusable) {
-            throw new StoreException('Discard this connection after an unconfirmed transaction outcome.');
+        $unusable = self::$unusableDrivers ??= new \WeakMap();
+        $active = self::$activeDrivers ??= new \WeakMap();
+        if (isset($unusable[$this->driver])) {
+            throw new StoreException('Discard this physical write driver after an unconfirmed transaction outcome.');
         }
+        if (isset($active[$this->driver])) {
+            throw new StoreException('A concurrent or reentrant operation on the same write driver is not supported.');
+        }
+        $active[$this->driver] = true;
         $beginAttempted = false;
         $begun = false;
         $commitAttempted = false;
@@ -57,12 +68,14 @@ final class Connection
             }
             $this->execute('SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE');
             $this->execute('SET LOCAL search_path = pg_catalog, pg_temp');
+            $this->execute('SET LOCAL row_security = off');
             $context = $this->one("SELECT set_config('statement_timeout', :statement_timeout, true),
                 set_config('lock_timeout', :lock_timeout, true),
                 set_config('synchronous_commit', CASE WHEN current_setting('synchronous_commit') = 'remote_apply'
                     THEN 'remote_apply' ELSE 'on' END, true),
                 pg_current_xact_id()::text AS xid, pg_backend_pid() AS pid,
-                current_setting('server_version_num') AS version", [
+                current_setting('server_version_num') AS version,
+                current_setting('fsync') AS fsync", [
                 'statement_timeout' => $this->timeoutMilliseconds . 'ms',
                 'lock_timeout' => $this->timeoutMilliseconds . 'ms',
             ]);
@@ -70,6 +83,9 @@ final class Connection
             $pid = self::integer($context['pid'] ?? null);
             if (self::integer($context['version'] ?? null) < 160000) {
                 throw new StoreException('PostgreSQL 16 or newer is required.');
+            }
+            if (($context['fsync'] ?? null) !== 'on') {
+                throw new StoreException('Durable idempotency requires PostgreSQL fsync=on.');
             }
             $result = $operation();
             $commitAttempted = true;
@@ -86,7 +102,7 @@ final class Connection
             return $result;
         } catch (\Throwable $e) {
             if ($commitAttempted || ($beginAttempted && !$begun)) {
-                $this->unusable = true;
+                $unusable[$this->driver] = true;
                 throw new StoreException('Transaction outcome unconfirmed; discard the connection and inspect authoritative state.', 0, $e);
             }
             if ($begun) {
@@ -95,11 +111,13 @@ final class Connection
                         throw new StoreException('The driver did not confirm rollback.');
                     }
                 } catch (\Throwable $rollback) {
-                    $this->unusable = true;
+                    $unusable[$this->driver] = true;
                     throw new StoreException('Rollback unconfirmed; discard the connection and inspect authoritative state.', 0, $rollback);
                 }
             }
             throw $e instanceof StoreException ? $e : new StoreException('PostgreSQL idempotency operation failed.', 0, $e);
+        } finally {
+            unset($active[$this->driver]);
         }
     }
 
@@ -108,7 +126,8 @@ final class Connection
         return '"' . $this->schema . '"."' . $name . '"';
     }
 
-    /** @param array<string, int|string|null> $parameters
+    /** @param non-empty-string $sql
+     * @param array<string, int|string|null> $parameters
      * @return array<string, mixed>|null
      */
     public function one(string $sql, #[\SensitiveParameter] array $parameters = []): ?array
@@ -122,7 +141,8 @@ final class Connection
         }
     }
 
-    /** @param array<string, int|string|null> $parameters
+    /** @param non-empty-string $sql
+     * @param array<string, int|string|null> $parameters
      * @return list<array<string, mixed>>
      */
     public function all(string $sql, #[\SensitiveParameter] array $parameters = []): array
@@ -139,7 +159,8 @@ final class Connection
         }
     }
 
-    /** @param array<string, int|string|null> $parameters */
+    /** @param non-empty-string $sql
+     * @param array<string, int|string|null> $parameters */
     public function execute(string $sql, #[\SensitiveParameter] array $parameters = []): int
     {
         return $this->driver->execute($sql, $parameters);
@@ -152,12 +173,27 @@ final class Connection
     public function now(): int
     {
         $table = $this->table('idempotency_clock');
-        if ($this->one("SELECT observed FROM $table WHERE singleton = true FOR UPDATE") === null) {
-            throw new StoreException('Missing idempotency clock row; inspect the installation.');
+        $records = $this->table('idempotency_records');
+        // The relation locks exclude SET UNLOGGED, replacement and other exclusive DDL
+        // while the following catalog check and operation are in progress.
+        $this->execute("LOCK TABLE $table, $records IN ROW EXCLUSIVE MODE");
+        $relations = $this->one("SELECT count(*) AS total FROM pg_catalog.pg_class
+            WHERE oid IN (CAST(:clock AS pg_catalog.regclass), CAST(:records AS pg_catalog.regclass))
+                AND relkind = 'r' AND relpersistence = 'p'", ['clock' => $table, 'records' => $records]);
+        if (self::integer($relations['total'] ?? null) !== 2) {
+            throw new StoreException('Idempotency requires two permanent, logged PostgreSQL tables.');
         }
-        $row = $this->one("UPDATE $table SET observed = greatest(observed, floor(extract(epoch FROM clock_timestamp()))::bigint)
-            WHERE singleton = true RETURNING observed");
-        return self::integer($row['observed'] ?? null);
+        // The volatile clock expression is evaluated on the row delivered by the locked CTE,
+        // not before waiting for its lock. Keep the existing tuple if time has not advanced.
+        $row = $this->one("WITH locked AS MATERIALIZED (
+            SELECT observed FROM $table WHERE singleton = true FOR UPDATE
+        ) SELECT observed, greatest(observed, floor(extract(epoch FROM clock_timestamp()))::bigint) AS instant FROM locked");
+        $observed = self::integer($row['observed'] ?? null);
+        $now = self::integer($row['instant'] ?? null);
+        if ($now > $observed && $this->execute("UPDATE $table SET observed = :now WHERE singleton = true", ['now' => $now]) !== 1) {
+            throw new StoreException('Cannot persist the idempotency clock.');
+        }
+        return $now;
     }
 
     /** @return array<string, mixed> */

@@ -26,7 +26,7 @@ final class CommitSafetyTest extends TestCase
     public function testFalseCommitAcknowledgementNeverGrantsClaim(): void
     {
         $request = Request::fromPayload('faults', 'false-ack', 'body');
-        $store = $this->interceptCommit(static function (DriverInterface $real): bool {
+        [$store, $database] = $this->interceptCommit(static function (DriverInterface $real): bool {
             if (!$real->rollbackTransaction()) {
                 throw new \RuntimeException('Test could not roll back the real transaction.');
             }
@@ -36,13 +36,13 @@ final class CommitSafetyTest extends TestCase
         self::assertNull($this->fixture->store()->inspect($request));
         self::assertInstanceOf(Claim::class, $this->fixture->store()->acquire($request, new Policy(60, 120)));
         $this->expectException(StoreException::class);
-        $store->inspect($request);
+        (new PostgresStore($database, $this->fixture->schema))->inspect($request);
     }
 
     public function testLostAcknowledgementDoesNotInvokeCallbackOrStealCommittedClaim(): void
     {
         $request = Request::fromPayload('faults', 'lost-ack', 'body');
-        $store = $this->interceptCommit(static function (DriverInterface $real): bool {
+        [$store] = $this->interceptCommit(static function (DriverInterface $real): bool {
             if (!$real->commitTransaction()) {
                 throw new \RuntimeException('Test could not commit the real transaction.');
             }
@@ -59,7 +59,7 @@ final class CommitSafetyTest extends TestCase
         $request = Request::fromPayload('faults', 'complete-ack', 'body');
         $claim = $this->fixture->store()->acquire($request, new Policy(60, 120));
         self::assertInstanceOf(Claim::class, $claim);
-        $store = $this->interceptCommit(static function (DriverInterface $real): bool {
+        [$store] = $this->interceptCommit(static function (DriverInterface $real): bool {
             if (!$real->commitTransaction()) {
                 throw new \RuntimeException('Test could not commit the real transaction.');
             }
@@ -93,8 +93,10 @@ final class CommitSafetyTest extends TestCase
         self::assertInstanceOf(Claim::class, $store->acquire($request, new Policy(60, 120)));
     }
 
-    /** @param callable(DriverInterface):bool $commit */
-    private function interceptCommit(callable $commit): PostgresStore
+    /** @param callable(DriverInterface):bool $commit
+     * @return array{PostgresStore, DatabaseInterface}
+     */
+    private function interceptCommit(callable $commit): array
     {
         $real = $this->fixture->connection()->getDriver(DatabaseInterface::WRITE);
         $driver = $this->createMock(DriverInterface::class);
@@ -108,7 +110,7 @@ final class CommitSafetyTest extends TestCase
         $driver->method('commitTransaction')->willReturnCallback(static fn (): bool => $commit($real));
         $database = $this->createMock(DatabaseInterface::class);
         $database->method('getDriver')->with(DatabaseInterface::WRITE)->willReturn($driver);
-        return new PostgresStore($database, $this->fixture->schema);
+        return [new PostgresStore($database, $this->fixture->schema), $database];
     }
 
     private function assertNoExecution(PostgresStore $store, Request $request): void

@@ -47,6 +47,8 @@ final readonly class Record
     public function matches(Attempt $attempt): bool
     {
         return $this->attempt->id === $attempt->id
+            && $this->attempt->request->scope === $attempt->request->scope
+            && $this->attempt->request->key === $attempt->request->key
             && hash_equals($this->attempt->request->fingerprint, $attempt->request->fingerprint);
     }
 

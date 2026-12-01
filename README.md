@@ -97,3 +97,19 @@ randomly named schemas. Never point them at production. CI provisions a database
 and runs the integration suite; no in-memory substitutes are used.
 
 MIT.
+
+### Storage safety requirements
+
+System schemas (including `pg_temp`) are rejected. The adapter checks both tables
+are ordinary permanent logged relations under relation locks, and rejects
+`fsync=off`. Row-level security is disabled locally so a policy that hides a
+record causes an error instead of being mistaken for absence. Do not install
+application triggers, policies or rules on these tables. Use an exclusively
+owned schema, a trusted driver and a direct or session-affine PostgreSQL
+connection. A transaction-pooling proxy is not supported by the same-backend
+commit check. Discard a write driver after an unconfirmed transaction; the
+adapter also rejects reuse of that driver object by any other store instance
+in the same PHP process. Do not share that driver with concurrent application
+code. The logical clock is locked on every operation, but its stored value is
+updated only when the observed second advances. Replay bytes are read only for
+an unexpired matching completed record, never for conflicts or owner mutations.

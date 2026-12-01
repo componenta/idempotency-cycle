@@ -30,7 +30,7 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
     {
         return $this->connection->transaction(function () use ($request, $policy): Claim|InProgress|Unknown|Completed|Conflict {
             $now = $this->connection->now();
-            $record = $this->record($request);
+            $record = $this->record($request, $now, true);
             if ($record !== null && !$record->expired($now)) {
                 $status = $record->status($request, $now);
                 if (!$status instanceof Retryable) {
@@ -61,7 +61,7 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
     {
         return $this->connection->transaction(function () use ($request): InProgress|Unknown|Completed|Conflict|Retryable|null {
             $now = $this->connection->now();
-            $record = $this->record($request);
+            $record = $this->record($request, $now, true);
             return $record === null || $record->expired($now) ? null : $record->status($request, $now);
         });
     }
@@ -156,7 +156,7 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
     {
         return $this->connection->transaction(function () use ($claim, $mutation): bool {
             $now = $this->connection->now();
-            $record = $this->record($claim->attempt->request);
+            $record = $this->record($claim->attempt->request, $now, false, true);
             return $record !== null && $record->owned($claim) && $mutation($record, $now);
         });
     }
@@ -166,7 +166,7 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
     {
         return $this->connection->transaction(function () use ($attempt, $mutation): bool {
             $now = $this->connection->now();
-            $record = $this->record($attempt->request);
+            $record = $this->record($attempt->request, $now);
             return $record !== null && $record->unknown($now) && $record->matches($attempt) && $mutation($record, $now);
         });
     }
@@ -203,11 +203,21 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
         }
     }
 
-    private function record(Request $request): ?Record
+    private function record(Request $request, int $now, bool $readPayload = false, bool $readOwner = false): ?Record
     {
-        $row = $this->connection->one("SELECT fingerprint, attempt, token_hash, state, deadline, lease_seconds, retention_seconds,
-            encode(payload, 'base64') AS payload FROM $this->table
-            WHERE scope = decode(:scope, 'hex') AND operation_key = decode(:key, 'hex')", self::identity($request));
+        $parameters = self::identity($request);
+        $payload = 'NULL';
+        $token = $readOwner ? 'token_hash' : 'NULL';
+        if ($readPayload) {
+            // Do not fetch or encode large results for conflicts or expired records.
+            $payload = "CASE WHEN state = 'completed' AND fingerprint = :fingerprint
+                AND deadline > :now THEN encode(payload, 'base64') ELSE NULL END";
+            $parameters['fingerprint'] = $request->fingerprint;
+            $parameters['now'] = $now;
+        }
+        $row = $this->connection->one("SELECT fingerprint, attempt, $token AS token_hash, state, deadline,
+            lease_seconds, retention_seconds, $payload AS payload FROM $this->table
+            WHERE scope = decode(:scope, 'hex') AND operation_key = decode(:key, 'hex')", $parameters);
         return $row === null ? null : Record::fromRow($request, $row);
     }
 

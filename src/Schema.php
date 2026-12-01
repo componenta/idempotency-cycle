@@ -18,7 +18,7 @@ final class Schema
             $connection->execute("CREATE TABLE $clock (
                 singleton boolean PRIMARY KEY CHECK (singleton),
                 observed bigint NOT NULL
-            )");
+            ) USING heap");
             $connection->execute("INSERT INTO $clock (singleton, observed)
                 VALUES (true, floor(extract(epoch FROM clock_timestamp()))::bigint)");
             $connection->execute("CREATE TABLE $records (
@@ -36,7 +36,7 @@ final class Schema
                 CHECK ((state IN ('active', 'unknown') AND token_hash IS NOT NULL AND payload IS NULL)
                     OR (state = 'completed' AND token_hash IS NULL AND payload IS NOT NULL)
                     OR (state = 'retryable' AND token_hash IS NULL AND payload IS NULL))
-            )");
+            ) USING heap");
             $connection->execute("CREATE INDEX idempotency_terminal_expiry ON $records (deadline, scope, operation_key)
                 WHERE state IN ('completed', 'retryable')");
             $connection->execute("CREATE INDEX idempotency_unresolved_identity ON $records (scope, operation_key)
