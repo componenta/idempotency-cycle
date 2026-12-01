@@ -158,9 +158,13 @@ with Infection 0.35.14, a coverage driver and the isolated integration database.
 Run `php -d memory_limit=256M tools/benchmark.php` in the same disposable
 PostgreSQL environment used by the integration tests. It checks and measures
 60 independent acquire/complete/replay cycles per worker with one and four
-simultaneous processes, exact 16 MiB binary replay and oversized result
-rejection, paginated discovery of 120 unresolved attempts, and bounded cleanup
-of 301 terminal records. It reports p50/p95/p99 cycle latency, throughput,
+simultaneous processes, exact 16 MiB and 64 MiB incompressible binary results
+and oversized result rejection, paginated discovery of 120 unresolved attempts,
+and bounded cleanup of 302 terminal records. Both payloads are replayed from
+an independent connection configured with the default 16 MiB write limit.
+The 64 MiB worker has a 512 MiB PHP memory limit; the other workers use 256 MiB.
+These are test-process budgets, not minimum application memory requirements.
+Payload reports include separate write/replay durations and PHP peak allocation. It reports p50/p95/p99 cycle latency, throughput,
 PHP worker peak memory and maintenance latency. CI retains the JSON with its
 coverage evidence. Timings are runner-specific observations, not performance
 thresholds or proof of a production service-level objective. The workload uses

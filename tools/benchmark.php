@@ -17,7 +17,8 @@ function runWorkers(Fixture $fixture, array $workers): array
     try {
         foreach ($workers as $name) {
             $processes[] = $process = new Process([
-                PHP_BINARY, '-d', 'memory_limit=256M', '-d', 'zend.exception_ignore_args=1',
+                PHP_BINARY, '-d', $name === 'payload-max' ? 'memory_limit=512M' : 'memory_limit=256M',
+                '-d', 'zend.exception_ignore_args=1',
                 __DIR__ . '/benchmark-worker.php', $fixture->schema, $name,
             ]);
             if ($process->readLine() !== "ready\n") {
@@ -81,8 +82,13 @@ try {
         throw new RuntimeException('Large payload verification did not finish.');
     }
 
+    $maximum = runWorkers($fixture, ['payload-max'])['reports'][0];
+    if (($maximum['payload_bytes'] ?? null) !== 64 * 1024 * 1024) {
+        throw new RuntimeException('Maximum payload verification did not finish.');
+    }
+
     $store = new PostgresStore($fixture->connection(), $fixture->schema, 20000, maxBatchSize: 100);
-    // Retain unresolved attempts and expire the 301 completed benchmark records.
+    // Retain unresolved attempts and expire the 302 completed benchmark records.
     for ($i = 0; $i < 120; ++$i) {
         $request = Request::fromPayload('benchmark-unknown', sprintf('%03d', $i), 'input');
         $claim = $store->acquire($request, new Policy(600, 86400));
@@ -107,7 +113,7 @@ try {
         $removed[] = $store->pruneExpired(100);
     }
     $cleanupMs = (hrtime(true) - $started) / 1e6;
-    if ($removed !== [100, 100, 100, 1, 0]
+    if ($removed !== [100, 100, 100, 2, 0]
         || count($store->findUnknown(100)) !== 100) {
         throw new RuntimeException('Cleanup count or unresolved record count is incorrect.');
     }
@@ -122,6 +128,7 @@ try {
     echo json_encode([
         'environment' => ['php' => PHP_VERSION, 'workload' => 'acquire + complete + replay per independent key'],
         'single_worker' => $single, 'four_workers' => $parallel, 'large_payload' => $large,
+        'maximum_payload' => $maximum,
         'maintenance' => ['discovered' => 120, 'discovery_ms' => $discoveryMs,
             'pruned' => array_sum($removed), 'cleanup_ms' => $cleanupMs],
     ], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR), PHP_EOL;

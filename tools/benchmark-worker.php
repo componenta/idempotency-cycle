@@ -16,7 +16,8 @@ if (!str_starts_with($schema, 'idempotency_test_') || !preg_match('/\A[a-z0-9-]+
 $database = Fixture::database($schema);
 $driver = $database->getDriver(DatabaseInterface::WRITE);
 $driver->connect();
-$store = new PostgresStore($database, $schema, 20000);
+$maxPayloadBytes = $worker === 'payload-max' ? 64 * 1024 * 1024 : 16 * 1024 * 1024;
+$store = new PostgresStore($database, $schema, 20000, maxPayloadBytes: $maxPayloadBytes);
 
 echo "ready\n";
 fflush(STDOUT);
@@ -27,15 +28,18 @@ memory_reset_peak_usage();
 $baseline = memory_get_usage(true);
 $started = hrtime(true);
 try {
-    if ($worker === 'payload') {
-        $request = Request::fromPayload('benchmark-payload', 'large-result', 'synthetic input');
+    if ($worker === 'payload' || $worker === 'payload-max') {
+        $request = Request::fromPayload('benchmark-payload', $worker, 'synthetic input');
         $policy = new Policy(600, 86400);
         $claim = $store->acquire($request, $policy);
         if (!$claim instanceof Claim) {
             throw new RuntimeException('Expected a new claim.');
         }
-        // Exactly the default 16 MiB write limit; include arbitrary binary bytes.
-        $payload = str_repeat("\0\xff\x80\x01", 4 * 1024 * 1024);
+        // Incompressible synthetic binary data exercises real TOAST, wire and
+        // PHP allocation costs rather than benefiting from a repetitive pattern.
+        $payload = random_bytes($maxPayloadBytes);
+        $payload[0] = "\0";
+        $payload[1] = "\xff";
         $hash = hash('sha256', $payload);
         try {
             $store->complete($claim, $payload . 'x');
@@ -45,18 +49,28 @@ try {
                 throw new RuntimeException('Oversized payload altered the claim.');
             }
         }
+        $writeStarted = hrtime(true);
         if (!$store->complete($claim, $payload)) {
             throw new RuntimeException('Exact-limit payload was rejected.');
         }
+        $writeNs = hrtime(true) - $writeStarted;
         unset($payload);
         // Replay via another connection, so a stale in-process value cannot pass.
+        // The default-limit reader must also replay results retained under a
+        // previously larger write limit; the write limit is not a read filter.
         $read = new PostgresStore(Fixture::database($schema), $schema, 20000);
+        $readStarted = hrtime(true);
         $result = $read->acquire($request, $policy);
-        if (!$result instanceof Completed || strlen($result->payload) !== 16 * 1024 * 1024
+        $readNs = hrtime(true) - $readStarted;
+        if (!$result instanceof Completed || strlen($result->payload) !== $maxPayloadBytes
             || hash('sha256', $result->payload) !== $hash) {
             throw new RuntimeException('Large binary replay differs from the original.');
         }
-        $report = ['payload_bytes' => strlen($result->payload)];
+        $report = [
+            'payload_bytes' => strlen($result->payload), 'write_ns' => $writeNs,
+            'replay_ns' => $readNs, 'reader_write_limit_bytes' => 16 * 1024 * 1024,
+            'memory_limit' => ini_get('memory_limit'),
+        ];
     } else {
         $executor = new Executor($store, new Policy(600, 86400));
         $samples = [];
