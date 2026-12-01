@@ -209,6 +209,96 @@ final class PostgresStoreTest extends TestCase
         self::assertInstanceOf(Claim::class, $store->acquire($request, $this->policy));
     }
 
+    public function testExactLeaseAndRetentionBoundariesUnderFrozenDatabaseClock(): void
+    {
+        $this->fixture->advance(86400);
+        $store = $this->fixture->store();
+        $request = Request::fromPayload('scope', 'exact-boundary', 'body');
+        $claim = $store->acquire($request, new Policy(2, 2));
+        self::assertInstanceOf(Claim::class, $claim);
+        $active = $store->inspect($request);
+        self::assertInstanceOf(InProgress::class, $active);
+        $this->fixture->advance(1);
+        self::assertEquals($active, $store->inspect($request));
+        $this->fixture->advance(1);
+        self::assertInstanceOf(Unknown::class, $store->inspect($request));
+        self::assertFalse($store->renew($claim));
+        self::assertTrue($store->complete($claim, 'settled'));
+        $result = $store->inspect($request);
+        self::assertInstanceOf(Completed::class, $result);
+        self::assertSame($active->leaseUntil + 2, $result->expiresAt);
+        $this->fixture->advance(1);
+        self::assertEquals($result, $store->inspect($request));
+        self::assertSame(0, $store->pruneExpired());
+        $this->fixture->advance(1);
+        self::assertNull($store->inspect($request));
+        self::assertSame(1, $store->pruneExpired());
+        self::assertInstanceOf(Claim::class, $store->acquire($request, $this->policy));
+    }
+
+    public function testOverflowDuringRenewalAndSettlementDoesNotChangeTheClaim(): void
+    {
+        $clock = $this->fixture->table('idempotency_clock');
+        $this->fixture->driver()->execute("UPDATE $clock SET observed = :instant", ['instant' => PHP_INT_MAX - 100]);
+        $store = $this->fixture->store();
+        $request = Request::fromPayload('scope', 'mutation-overflow', 'body');
+        $claim = $store->acquire($request, new Policy(80, 120));
+        self::assertInstanceOf(Claim::class, $claim);
+        $this->fixture->advance(30);
+        $before = $store->inspect($request);
+        self::assertInstanceOf(InProgress::class, $before);
+        self::assertSame(PHP_INT_MAX - 20, $before->leaseUntil);
+        foreach ([
+            static fn (): bool => $store->renew($claim),
+            static fn (): bool => $store->complete($claim, 'not saved'),
+            static fn (): bool => $store->abandon($claim),
+        ] as $mutation) {
+            try {
+                $mutation();
+                self::fail('An overflowing deadline was accepted.');
+            } catch (StoreException $e) {
+                self::assertStringContainsString('Timestamp overflow', $e->getMessage());
+                self::assertEquals($before, $store->inspect($request));
+            }
+        }
+        self::assertTrue($store->markUnknown($claim));
+        foreach ([
+            static fn (): bool => $store->resolveCompleted($claim->attempt, 'not saved'),
+            static fn (): bool => $store->resolveRetryable($claim->attempt),
+        ] as $mutation) {
+            try {
+                $mutation();
+                self::fail('An overflowing recovery deadline was accepted.');
+            } catch (StoreException $e) {
+                self::assertStringContainsString('Timestamp overflow', $e->getMessage());
+                $unknown = $store->inspect($request);
+                self::assertInstanceOf(Unknown::class, $unknown);
+                self::assertSame($claim->attempt->id, $unknown->attempt->id);
+            }
+        }
+    }
+
+    public function testFullLengthBinaryIdentityAndPrefixDoNotAlias(): void
+    {
+        $store = $this->fixture->store();
+        $scope = str_repeat("\xff", 254) . "\0";
+        $key = str_repeat("\0", 254) . "\xff";
+        $first = Request::fromPayload($scope, $key, 'input');
+        $second = Request::fromPayload($scope, substr($key, 0, -1), 'input');
+        $a = $store->acquire($first, $this->policy);
+        $b = $store->acquire($second, $this->policy);
+        self::assertInstanceOf(Claim::class, $a);
+        self::assertInstanceOf(Claim::class, $b);
+        self::assertTrue($store->complete($a, 'full-length'));
+        self::assertTrue($store->complete($b, 'prefix'));
+        $result = $store->inspect($first);
+        self::assertInstanceOf(Completed::class, $result);
+        self::assertSame('full-length', $result->payload);
+        $result = $store->inspect($second);
+        self::assertInstanceOf(Completed::class, $result);
+        self::assertSame('prefix', $result->payload);
+    }
+
     public function testExistingTransactionIsNotCommittedOrRolledBackByStore(): void
     {
         $db = $this->fixture->connection();

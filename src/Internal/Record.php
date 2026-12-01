@@ -40,6 +40,12 @@ final readonly class Record
         return ['state' => $this->state, 'deadline' => $this->deadline];
     }
 
+    /** Adapter-internal compare-and-set guard; never expose or log this value. */
+    public function ownershipHash(): ?string
+    {
+        return $this->tokenHash;
+    }
+
     public function expired(int $now): bool
     {
         return ($this->state === 'completed' || $this->state === 'retryable') && $now >= $this->deadline;

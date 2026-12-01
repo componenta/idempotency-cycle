@@ -26,16 +26,20 @@ final class CommitSafetyTest extends TestCase
     public function testFalseCommitAcknowledgementNeverGrantsClaim(): void
     {
         $request = Request::fromPayload('faults', 'false-ack', 'body');
-        [$store, $database] = $this->interceptCommit(static function (DriverInterface $real): bool {
+        $rolledBack = false;
+        [$store, $database] = $this->interceptCommit(static function (DriverInterface $real) use (&$rolledBack): bool {
             if (!$real->rollbackTransaction()) {
                 throw new \RuntimeException('Test could not roll back the real transaction.');
             }
+            $rolledBack = true;
             return true;
         });
         $this->assertNoExecution($store, $request);
+        self::assertTrue($rolledBack, 'The false acknowledgement must follow an actual rollback.');
         self::assertNull($this->fixture->store()->inspect($request));
         self::assertInstanceOf(Claim::class, $this->fixture->store()->acquire($request, new Policy(60, 120)));
         $this->expectException(StoreException::class);
+        $this->expectExceptionMessage('Discard this physical write driver');
         (new PostgresStore($database, $this->fixture->schema))->inspect($request);
     }
 
@@ -166,7 +170,7 @@ final class CommitSafetyTest extends TestCase
         $driver->method('rollbackTransaction')->willReturnCallback($real->rollbackTransaction(...));
         $driver->method('query')->willReturnCallback($real->query(...));
         $driver->method('execute')->willReturnCallback($real->execute(...));
-        $driver->method('commitTransaction')->willReturnCallback(static fn (): bool => $commit($real));
+        $driver->expects(self::once())->method('commitTransaction')->willReturnCallback(static fn (): bool => $commit($real));
         $database = $this->createMock(DatabaseInterface::class);
         $database->method('getDriver')->with(DatabaseInterface::WRITE)->willReturn($driver);
         return [new PostgresStore($database, $this->fixture->schema), $database];

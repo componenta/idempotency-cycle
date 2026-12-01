@@ -1,0 +1,191 @@
+<?php
+declare(strict_types=1);
+
+namespace Componenta\Idempotency\Cycle\Tests;
+
+use Componenta\Idempotency\{Attempt, Claim, Completed, Executor, InProgress, Policy, Request, StoreException};
+use Componenta\Idempotency\Cycle\PostgresStore;
+use Cycle\Database\Database;
+use Cycle\Database\DatabaseInterface;
+use Cycle\Database\Driver\DriverInterface;
+use PHPUnit\Framework\TestCase;
+
+final class StorageGuardTest extends TestCase
+{
+    private Fixture $fixture;
+
+    protected function setUp(): void
+    {
+        $this->fixture = new Fixture();
+    }
+
+    protected function tearDown(): void
+    {
+        $this->fixture->close();
+    }
+
+    public function testPhysicalWriteDriverIsUsedEvenWhenReadDriverHasAnOpenTransaction(): void
+    {
+        $write = $this->fixture->connection()->getDriver(DatabaseInterface::WRITE);
+        $read = $this->fixture->connection()->getDriver(DatabaseInterface::WRITE);
+        $database = new Database('split-drivers', 'ignored_prefix_', $write, $read);
+        self::assertTrue($read->beginTransaction());
+        try {
+            // A read-routed operation would be unable to use this driver:
+            // it is inside a caller-owned transaction.
+            $store = new PostgresStore($database, $this->fixture->schema);
+            $request = Request::fromPayload('scope', 'write-driver', 'body');
+            $claim = $store->acquire($request, new Policy(60, 120));
+            self::assertInstanceOf(Claim::class, $claim);
+            self::assertTrue($store->complete($claim, 'result'));
+            $result = $store->inspect($request);
+            self::assertInstanceOf(Completed::class, $result);
+            self::assertSame('result', $result->payload);
+            self::assertSame(1, $read->getTransactionLevel());
+            self::assertSame(0, $write->getTransactionLevel());
+        } finally {
+            $read->rollbackTransaction();
+        }
+    }
+
+    public function testBorrowedSessionSettingsAreRestoredAfterCommitAndRollback(): void
+    {
+        $database = $this->fixture->connection();
+        $driver = $database->getDriver(DatabaseInterface::WRITE);
+        $driver->execute("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
+        $driver->execute("SET search_path = public, pg_catalog");
+        $driver->execute("SET statement_timeout = '19s'");
+        $driver->execute("SET lock_timeout = '11s'");
+        $driver->execute("SET synchronous_commit = off");
+        $driver->execute("SET row_security = on");
+        $readSettings = static function () use ($driver): array {
+            $statement = $driver->query("SELECT current_setting('default_transaction_isolation') AS isolation,
+                current_setting('default_transaction_read_only') AS readonly,
+                current_setting('search_path') AS path, current_setting('statement_timeout') AS statement_timeout,
+                current_setting('lock_timeout') AS lock_timeout, current_setting('synchronous_commit') AS synchronous_commit,
+                current_setting('row_security') AS row_security");
+            try {
+                $row = $statement->fetch();
+                self::assertIsArray($row);
+                return $row;
+            } finally {
+                $statement->close();
+            }
+        };
+        $before = $readSettings();
+        self::assertSame('repeatable read', $before['isolation']);
+        self::assertSame('on', $before['readonly']);
+        self::assertSame('off', $before['synchronous_commit']);
+
+        $store = new PostgresStore($database, $this->fixture->schema, 5000, 0);
+        $request = Request::fromPayload('scope', 'session-settings', 'body');
+        $claim = $store->acquire($request, new Policy(60, 120));
+        self::assertInstanceOf(Claim::class, $claim);
+        self::assertSame($before, $readSettings());
+        try {
+            $store->complete($claim, 'too large');
+            self::fail('The zero result budget must reject a non-empty result.');
+        } catch (StoreException $e) {
+            self::assertStringContainsString('payload limit', $e->getMessage());
+        }
+        self::assertSame($before, $readSettings());
+        self::assertTrue($store->complete($claim, ''));
+        self::assertSame($before, $readSettings());
+    }
+
+    public function testUnexpectedInsertCannotReplaceAnotherAttempt(): void
+    {
+        $request = Request::fromPayload('scope', 'insert-guard', 'body');
+        $other = new Claim(new Attempt($request, bin2hex(random_bytes(16))), bin2hex(random_bytes(32)));
+        $injected = false;
+        $table = $this->fixture->table();
+        $store = $this->interceptExecute(function (string $sql) use ($table, $other, &$injected): void {
+            if (!str_contains($sql, "INSERT INTO $table") || $injected) {
+                return;
+            }
+            // Deliberately bypass the adapter's clock lock to simulate a storage
+            // invariant violation. This is not a supported application write.
+            $request = $other->attempt->request;
+            $changed = $this->fixture->driver()->execute("INSERT INTO $table
+                (scope, operation_key, fingerprint, attempt, token_hash, state, deadline, lease_seconds, retention_seconds, payload)
+                VALUES (decode(:scope, 'hex'), decode(:key, 'hex'), :fingerprint, :attempt, :hash, 'active',
+                    floor(extract(epoch FROM clock_timestamp()))::bigint + 3600, 3600, 120, NULL)", [
+                'scope' => bin2hex($request->scope), 'key' => bin2hex($request->key),
+                'fingerprint' => $request->fingerprint, 'attempt' => $other->attempt->id,
+                'hash' => hash('sha256', $other->token()),
+            ]);
+            $injected = $changed === 1;
+        });
+        $calls = 0;
+        try {
+            (new Executor($store, new Policy(60, 120)))->execute($request, static function () use (&$calls): string {
+                ++$calls;
+                return 'must not run';
+            });
+            self::fail('The new attempt was overwritten.');
+        } catch (StoreException $e) {
+            self::assertStringContainsString('exactly one acquired record', $e->getMessage());
+        }
+        self::assertTrue($injected);
+        self::assertSame(0, $calls);
+        $fresh = $this->fixture->store();
+        self::assertInstanceOf(InProgress::class, $fresh->inspect($request));
+        self::assertTrue($fresh->complete($other, 'verified'));
+        $result = $fresh->inspect($request);
+        self::assertInstanceOf(Completed::class, $result);
+        self::assertSame('verified', $result->payload);
+    }
+
+    public function testUnexpectedOwnerChangeCannotSettleWithTheOldCredential(): void
+    {
+        $request = Request::fromPayload('scope', 'owner-guard', 'body');
+        $fresh = $this->fixture->store();
+        $claim = $fresh->acquire($request, new Policy(60, 120));
+        self::assertInstanceOf(Claim::class, $claim);
+        $other = new Claim($claim->attempt, bin2hex(random_bytes(32)));
+        $injected = false;
+        $table = $this->fixture->table();
+        $store = $this->interceptExecute(function (string $sql) use ($table, $other, &$injected): void {
+            if (!str_contains($sql, "UPDATE $table SET state = :state") || $injected) {
+                return;
+            }
+            $changed = $this->fixture->driver()->execute("UPDATE $table SET token_hash = :hash WHERE attempt = :attempt", [
+                'hash' => hash('sha256', $other->token()), 'attempt' => $other->attempt->id,
+            ]);
+            $injected = $changed === 1;
+        });
+        try {
+            $store->complete($claim, 'stale owner');
+            self::fail('The stale token overwrote a changed owner.');
+        } catch (StoreException $e) {
+            self::assertStringContainsString('exactly one settled record', $e->getMessage());
+        }
+        self::assertTrue($injected);
+        self::assertFalse($fresh->complete($claim, 'old'));
+        self::assertTrue($fresh->complete($other, 'new'));
+        $result = $fresh->inspect($request);
+        self::assertInstanceOf(Completed::class, $result);
+        self::assertSame('new', $result->payload);
+    }
+
+    /** @param callable(string):void $beforeExecute */
+    private function interceptExecute(callable $beforeExecute): PostgresStore
+    {
+        $real = $this->fixture->connection()->getDriver(DatabaseInterface::WRITE);
+        $driver = $this->createMock(DriverInterface::class);
+        $driver->method('getType')->willReturn('Postgres');
+        $driver->method('isReadonly')->willReturn(false);
+        $driver->method('getTransactionLevel')->willReturnCallback($real->getTransactionLevel(...));
+        $driver->method('beginTransaction')->willReturnCallback($real->beginTransaction(...));
+        $driver->method('rollbackTransaction')->willReturnCallback($real->rollbackTransaction(...));
+        $driver->method('commitTransaction')->willReturnCallback($real->commitTransaction(...));
+        $driver->method('query')->willReturnCallback($real->query(...));
+        $driver->method('execute')->willReturnCallback(static function (string $sql, array $parameters = []) use ($real, $beforeExecute): int {
+            $beforeExecute($sql);
+            return $real->execute($sql, $parameters);
+        });
+        $database = $this->createMock(DatabaseInterface::class);
+        $database->method('getDriver')->with(DatabaseInterface::WRITE)->willReturn($driver);
+        return new PostgresStore($database, $this->fixture->schema);
+    }
+}

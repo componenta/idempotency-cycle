@@ -69,23 +69,25 @@ final class Connection
             $this->execute('SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE');
             $this->execute('SET LOCAL search_path = pg_catalog, pg_temp');
             $this->execute('SET LOCAL row_security = off');
-            $context = $this->one("SELECT set_config('statement_timeout', :statement_timeout, true),
-                set_config('lock_timeout', :lock_timeout, true),
-                set_config('synchronous_commit', CASE WHEN current_setting('synchronous_commit') = 'remote_apply'
-                    THEN 'remote_apply' ELSE 'on' END, true),
+            // A timeout set within a statement cannot bound that same statement.
+            // Set the budgets before assigning the transaction ID and inspecting the server.
+            $this->execute("SET LOCAL statement_timeout = '{$this->timeoutMilliseconds}ms'");
+            $this->execute("SET LOCAL lock_timeout = '{$this->timeoutMilliseconds}ms'");
+            $context = $this->one("SELECT set_config('synchronous_commit', CASE WHEN current_setting('synchronous_commit') = 'remote_apply'
+                    THEN 'remote_apply' ELSE 'on' END, true) AS commit_mode,
                 pg_current_xact_id()::text AS xid, pg_backend_pid() AS pid,
                 current_setting('server_version_num') AS version,
-                current_setting('fsync') AS fsync", [
-                'statement_timeout' => $this->timeoutMilliseconds . 'ms',
-                'lock_timeout' => $this->timeoutMilliseconds . 'ms',
-            ]);
+                current_setting('fsync') AS fsync, current_setting('full_page_writes') AS full_page_writes");
             $xid = self::string($context['xid'] ?? null);
             $pid = self::integer($context['pid'] ?? null);
             if (self::integer($context['version'] ?? null) < 160000) {
                 throw new StoreException('PostgreSQL 16 or newer is required.');
             }
-            if (($context['fsync'] ?? null) !== 'on') {
-                throw new StoreException('Durable idempotency requires PostgreSQL fsync=on.');
+            if (($context['fsync'] ?? null) !== 'on' || ($context['full_page_writes'] ?? null) !== 'on') {
+                throw new StoreException('Durable idempotency requires PostgreSQL fsync=on and full_page_writes=on.');
+            }
+            if (!in_array($context['commit_mode'] ?? null, ['on', 'remote_apply'], true)) {
+                throw new StoreException('PostgreSQL did not confirm a durable synchronous commit mode.');
             }
             $result = $operation();
             if ($this->driver->getTransactionLevel() !== 1) {

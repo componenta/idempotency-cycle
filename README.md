@@ -66,7 +66,8 @@ external operation simply because a lease expired.
 
 Transactions set local statement_timeout, lock_timeout, and synchronous_commit=on
 (preserving remote_apply). They use READ COMMITTED and a local safe search path.
-The default timeout is 5000 ms; it does not cover the post-commit confirmation
+Timeouts are installed before assigning the transaction ID. The default timeout
+is 5000 ms; it does not cover transaction startup, the post-commit confirmation
 query or end-to-end network time. Configure driver-level timeouts as appropriate. Durable
 PostgreSQL configuration (including fsync), backups, failover guarantees and
 exclusive table ownership remain operator responsibilities. Never write directly
@@ -100,7 +101,7 @@ and runs the integration suite; no in-memory substitutes are used.
 
 System schemas (including `pg_temp`) are rejected. The adapter checks both tables
 are ordinary permanent logged relations under relation locks, and rejects
-`fsync=off`. Row-level security is disabled locally so a policy that hides a
+`fsync=off` or `full_page_writes=off`. Row-level security is disabled locally so a policy that hides a
 record causes an error instead of being mistaken for absence. Do not install
 application triggers, policies or rules on these tables. Use an exclusively
 owned schema, a trusted driver and a direct or session-affine PostgreSQL
@@ -109,7 +110,10 @@ commit check. Discard a write driver after an unconfirmed transaction; the
 adapter also rejects reuse of that driver object by any other store instance
 in the same PHP process. Do not share that driver with concurrent application
 code. The logical clock is locked on every operation, but its stored value is
-updated only when the observed second advances. Replay bytes are read only for
+updated only when the observed second advances. Mutating SQL statements also
+verify the expected incarnation/state/deadline and ownership hash as a defense-in-depth measure;
+unexpected changes fail closed. Direct writes to these tables remain unsupported.
+Replay bytes are read only for
 an unexpired matching completed record, never for conflicts or owner mutations.
 
 ## Test scope and diagnostics

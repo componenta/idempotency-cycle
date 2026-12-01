@@ -39,16 +39,29 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
             }
             $claim = new Claim(new Attempt($request, bin2hex(random_bytes(16))), bin2hex(random_bytes(32)));
             $deadline = self::deadline($now, $policy->leaseSeconds);
-            $changed = $this->connection->execute("INSERT INTO $this->table
-                (scope, operation_key, fingerprint, attempt, token_hash, state, deadline, lease_seconds, retention_seconds, payload)
-                VALUES (decode(:scope, 'hex'), decode(:key, 'hex'), :fingerprint, :attempt, :token_hash, 'active', :deadline, :lease, :retention, NULL)
-                ON CONFLICT (scope, operation_key) DO UPDATE SET
-                    fingerprint = excluded.fingerprint, attempt = excluded.attempt, token_hash = excluded.token_hash,
-                    state = 'active', deadline = excluded.deadline, lease_seconds = excluded.lease_seconds,
-                    retention_seconds = excluded.retention_seconds, payload = NULL",
-                self::identity($request) + ['fingerprint' => $request->fingerprint, 'attempt' => $claim->attempt->id,
-                    'token_hash' => hash('sha256', $claim->token()), 'deadline' => $deadline,
-                    'lease' => $policy->leaseSeconds, 'retention' => $policy->retentionSeconds]);
+            $parameters = self::identity($request) + [
+                'fingerprint' => $request->fingerprint, 'attempt' => $claim->attempt->id,
+                'token_hash' => hash('sha256', $claim->token()), 'deadline' => $deadline,
+                'lease' => $policy->leaseSeconds, 'retention' => $policy->retentionSeconds,
+            ];
+            if ($record === null) {
+                $changed = $this->connection->execute("INSERT INTO $this->table
+                    (scope, operation_key, fingerprint, attempt, token_hash, state, deadline, lease_seconds, retention_seconds, payload)
+                    VALUES (decode(:scope, 'hex'), decode(:key, 'hex'), :fingerprint, :attempt, :token_hash, 'active', :deadline, :lease, :retention, NULL)
+                    ON CONFLICT (scope, operation_key) DO NOTHING", $parameters);
+            } else {
+                // In addition to the store clock lock, guard replacement against
+                // an unexpected change of the previously observed incarnation.
+                $changed = $this->connection->execute("UPDATE $this->table SET
+                    fingerprint = :fingerprint, attempt = :attempt, token_hash = :token_hash,
+                    state = 'active', deadline = :deadline, lease_seconds = :lease,
+                    retention_seconds = :retention, payload = NULL
+                    WHERE scope = decode(:scope, 'hex') AND operation_key = decode(:key, 'hex')
+                    AND attempt = :old_attempt AND fingerprint = :old_fingerprint
+                    AND state = :old_state AND deadline = :old_deadline
+                    AND token_hash IS NOT DISTINCT FROM NULLIF(:old_token_hash, '')",
+                    $parameters + self::expected($record));
+            }
             if ($changed !== 1) {
                 throw new StoreException('Expected exactly one acquired record.');
             }
@@ -73,7 +86,7 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
             if ($record->unknown($now)) {
                 return false;
             }
-            $this->change($record->attempt->request, 'active',
+            $this->change($record, 'active',
                 max($record->deadline, self::deadline($now, $record->leaseSeconds)));
             return true;
         });
@@ -89,7 +102,7 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
     public function markUnknown(#[\SensitiveParameter] Claim $claim): bool
     {
         return $this->ownerMutation($claim, function (#[\SensitiveParameter] Record $record, int $now): bool {
-            $this->change($record->attempt->request, 'unknown', $record->deadline);
+            $this->change($record, 'unknown', $record->deadline);
             return true;
         });
     }
@@ -144,9 +157,11 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
         return $this->connection->transaction(function () use ($limit): int {
             $now = $this->connection->now();
             return $this->connection->execute("DELETE FROM $this->table AS r USING (
-                SELECT scope, operation_key FROM $this->table WHERE state IN ('completed', 'retryable') AND deadline <= :now
+                SELECT scope, operation_key, attempt, state, deadline FROM $this->table
+                WHERE state IN ('completed', 'retryable') AND deadline <= :now
                 ORDER BY deadline, scope, operation_key LIMIT CAST(:limit AS bigint)
-            ) AS expired WHERE r.scope = expired.scope AND r.operation_key = expired.operation_key",
+            ) AS expired WHERE r.scope = expired.scope AND r.operation_key = expired.operation_key
+                AND r.attempt = expired.attempt AND r.state = expired.state AND r.deadline = expired.deadline",
                 ['now' => $now, 'limit' => $limit]);
         });
     }
@@ -166,7 +181,7 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
     {
         return $this->connection->transaction(function () use ($attempt, $mutation): bool {
             $now = $this->connection->now();
-            $record = $this->record($attempt->request, $now);
+            $record = $this->record($attempt->request, $now, false, true);
             return $record !== null && $record->unknown($now) && $record->matches($attempt) && $mutation($record, $now);
         });
     }
@@ -178,7 +193,7 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
         }
         $deadline = self::deadline($now, $record->retentionSeconds);
         $payloadExpression = $payload === null ? 'NULL' : "decode(:payload, 'base64')";
-        $parameters = self::identity($record->attempt->request) + [
+        $parameters = self::identity($record->attempt->request) + self::expected($record) + [
             'state' => $payload === null ? 'retryable' : 'completed', 'deadline' => $deadline,
         ];
         if ($payload !== null) {
@@ -186,18 +201,24 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
         }
         $changed = $this->connection->execute("UPDATE $this->table SET state = :state, deadline = :deadline,
             token_hash = NULL, payload = $payloadExpression
-            WHERE scope = decode(:scope, 'hex') AND operation_key = decode(:key, 'hex')", $parameters);
+            WHERE scope = decode(:scope, 'hex') AND operation_key = decode(:key, 'hex')
+            AND attempt = :old_attempt AND fingerprint = :old_fingerprint
+            AND state = :old_state AND deadline = :old_deadline
+                    AND token_hash IS NOT DISTINCT FROM NULLIF(:old_token_hash, '')", $parameters);
         if ($changed !== 1) {
             throw new StoreException('Expected exactly one settled record.');
         }
         return true;
     }
 
-    private function change(Request $request, string $state, int $deadline): void
+    private function change(#[\SensitiveParameter] Record $record, string $state, int $deadline): void
     {
         $changed = $this->connection->execute("UPDATE $this->table SET state = :state, deadline = :deadline
-            WHERE scope = decode(:scope, 'hex') AND operation_key = decode(:key, 'hex')",
-            self::identity($request) + ['state' => $state, 'deadline' => $deadline]);
+            WHERE scope = decode(:scope, 'hex') AND operation_key = decode(:key, 'hex')
+            AND attempt = :old_attempt AND fingerprint = :old_fingerprint
+            AND state = :old_state AND deadline = :old_deadline
+                    AND token_hash IS NOT DISTINCT FROM NULLIF(:old_token_hash, '')",
+            self::identity($record->attempt->request) + self::expected($record) + ['state' => $state, 'deadline' => $deadline]);
         if ($changed !== 1) {
             throw new StoreException('Expected exactly one changed record.');
         }
@@ -225,6 +246,18 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
     private static function identity(Request $request): array
     {
         return ['scope' => bin2hex($request->scope), 'key' => bin2hex($request->key)];
+    }
+
+    /** @return array{old_attempt:string,old_fingerprint:string,old_state:string,old_deadline:int,old_token_hash:string} */
+    private static function expected(#[\SensitiveParameter] Record $record): array
+    {
+        return [
+            'old_attempt' => $record->attempt->id,
+            'old_fingerprint' => $record->attempt->request->fingerprint,
+            'old_state' => $record->state,
+            'old_deadline' => $record->deadline,
+            'old_token_hash' => $record->ownershipHash() ?? '',
+        ];
     }
 
     private static function deadline(int $now, int $seconds): int
