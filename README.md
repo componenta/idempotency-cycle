@@ -235,3 +235,17 @@ and query caching, and never log raw exceptions or traces in production.
 ## License
 
 MIT.
+
+### Correctness-checked performance workload
+
+Run `php -d memory_limit=256M tools/benchmark.php` in the same disposable
+PostgreSQL environment used by the integration tests. It checks and measures
+60 independent acquire/complete/replay cycles per worker with one and four
+simultaneous processes, exact 16 MiB binary replay and oversized result
+rejection, paginated discovery of 120 unresolved attempts, and bounded cleanup
+of 301 terminal records. It reports p50/p95/p99 cycle latency, throughput,
+PHP worker peak memory and maintenance latency. CI retains the JSON with its
+coverage evidence. Timings are runner-specific observations, not performance
+thresholds or proof of a production service-level objective. The workload uses
+a randomly created test schema and must never target a production database.
+

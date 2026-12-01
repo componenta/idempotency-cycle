@@ -97,6 +97,14 @@ jobs:
           bash tests/Support/crash-durability.sh | tee build/coverage/crash-durability.log
         env:
           IDEMPOTENCY_CRASH_CONTAINER: ${{ job.services.postgres.id }}
+      - name: Measure correctness-checked PostgreSQL workloads
+        if: matrix.php == '8.4' && matrix.postgres == '16'
+        shell: bash
+        run: |
+          set -o pipefail
+          php -d zend.exception_ignore_args=1 -d memory_limit=256M tools/benchmark.php | tee build/coverage/benchmark.json
+        env:
+          XDEBUG_MODE: 'off'
       - name: Retain coverage evidence
         if: always() && matrix.php == '8.4' && matrix.postgres == '16'
         uses: actions/upload-artifact@v4
