@@ -56,6 +56,37 @@ final class PostgresStoreTest extends TestCase
         }
     }
 
+    public function testDatabaseFailureDoesNotExposeRawSqlOrPayloadAndAllowsConfirmedRollbackReuse(): void
+    {
+        $store = $this->fixture->store();
+        $request = Request::fromPayload('diagnostics', 'sensitive', 'input');
+        $claim = $store->acquire($request, new Policy(60, 120));
+        self::assertInstanceOf(Claim::class, $claim);
+        $secret = "private-result\0\xff";
+        // Force a real PostgreSQL CHECK violation with a binary result. The driver
+        // normally includes the interpolated SQL and the failing row in its error.
+        $this->fixture->driver()->execute("ALTER TABLE " . $this->fixture->table()
+            . " ADD CHECK (payload IS NULL OR payload <> decode('" . bin2hex($secret) . "', 'hex'))");
+        try {
+            $store->complete($claim, $secret);
+            self::fail('The database constraint must reject the result.');
+        } catch (StoreException $error) {
+            self::assertStringContainsString('SQLSTATE 23514', $error->getMessage());
+            for ($cause = $error; $cause !== null; $cause = $cause->getPrevious()) {
+                self::assertNotInstanceOf(\Cycle\Database\Exception\DBALException::class, $cause);
+                self::assertNotInstanceOf(\PDOException::class, $cause);
+                self::assertStringNotContainsString('private-result', $cause->getMessage());
+                self::assertStringNotContainsString(bin2hex($secret), $cause->getMessage());
+                self::assertStringNotContainsString(base64_encode($secret), $cause->getMessage());
+            }
+        }
+        self::assertInstanceOf(InProgress::class, $store->inspect($request));
+        self::assertTrue($store->complete($claim, 'safe result'));
+        $result = $store->inspect($request);
+        self::assertInstanceOf(Completed::class, $result);
+        self::assertSame('safe result', $result->payload);
+    }
+
     public function testDurableReplayAndConflictAreBinaryExact(): void
     {
         $a = $this->fixture->store();

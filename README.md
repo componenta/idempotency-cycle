@@ -217,8 +217,15 @@ This is a process/container crash check, not a power-loss, storage-device
 failure or asynchronous replication failover test. Its result must be
 confirmed by an actual CI run.
 
-Driver diagnostics may still contain SQL parameters. Do not log raw exceptions,
-traces or SQL in production; protect error reporting and driver logging.
+Cycle/PDO database exceptions crossing the adapter boundary are replaced by a
+safe StoreException; when available, the validated five-character SQLSTATE is
+retained. Raw SQL, driver messages, driver exception objects and their original
+traces are deliberately not chained. This applies also to commit, rollback and
+disconnect diagnostics. Non-database exceptions from trusted custom drivers are
+not sanitized. Cycle's own logger may emit a database error before the adapter
+can sanitize it, even with SQL interpolation disabled. Use a dedicated driver
+without a logger (or a strictly redacting logger), disable SQL parameter logging
+and query caching, and never log raw exceptions or traces in production.
 
 ## License
 

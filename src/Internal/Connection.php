@@ -6,6 +6,7 @@ namespace Componenta\Idempotency\Cycle\Internal;
 use Componenta\Idempotency\StoreException;
 use Cycle\Database\DatabaseInterface;
 use Cycle\Database\Driver\DriverInterface;
+use Cycle\Database\Exception\DBALException;
 
 /** @internal */
 final class Connection
@@ -35,7 +36,7 @@ final class Connection
                 throw new StoreException('A writable PostgreSQL driver is required.');
             }
         } catch (\Throwable $e) {
-            throw new StoreException('Cannot initialize PostgreSQL idempotency connection.', 0, $e);
+            throw new StoreException('Cannot initialize PostgreSQL idempotency connection.', 0, self::safeFailure($e));
         }
     }
 
@@ -109,6 +110,7 @@ final class Connection
             }
             return $result;
         } catch (\Throwable $e) {
+            $e = self::safeFailure($e);
             if ($commitAttempted || $boundaryInvalid || ($beginAttempted && !$owned)) {
                 throw $this->quarantine($unusable, $owned,
                     'Transaction outcome unconfirmed; discard the connection and inspect authoritative state.', $e);
@@ -121,13 +123,39 @@ final class Connection
                     }
                 } catch (\Throwable $rollback) {
                     throw $this->quarantine($unusable, $owned,
-                        'Rollback unconfirmed; discard the connection and inspect authoritative state.', $e, $rollback);
+                        'Rollback unconfirmed; discard the connection and inspect authoritative state.', $e, self::safeFailure($rollback));
                 }
             }
             throw $e instanceof StoreException ? $e : new StoreException('PostgreSQL idempotency operation failed.', 0, $e);
         } finally {
             unset($active[$this->driver]);
         }
+    }
+
+    /**
+     * Cycle may retain interpolated SQL and PDO's message may include row data.
+     * Preserve the safe SQLSTATE, not the database exception or its raw trace.
+     */
+    private static function safeFailure(#[\SensitiveParameter] \Throwable $failure): \Throwable
+    {
+        $databaseFailure = false;
+        $sqlState = null;
+        for ($cause = $failure; $cause !== null; $cause = $cause->getPrevious()) {
+            if ($cause instanceof DBALException) {
+                $databaseFailure = true;
+            }
+            if ($cause instanceof \PDOException) {
+                $databaseFailure = true;
+                $candidate = $cause->errorInfo[0] ?? $cause->getCode();
+                if (is_string($candidate) && preg_match('/\A[0-9A-Z]{5}\z/', $candidate) === 1) {
+                    $sqlState = $candidate;
+                }
+            }
+        }
+        if (!$databaseFailure) {
+            return $failure;
+        }
+        return new StoreException('PostgreSQL driver failure' . ($sqlState === null ? '.' : ' (SQLSTATE ' . $sqlState . ').'));
     }
 
     /** Read mutable driver state again after every transaction boundary.
@@ -159,7 +187,7 @@ final class Connection
                     throw new StoreException('The quarantined driver did not confirm disconnection.');
                 }
             } catch (\Throwable $error) {
-                $disconnectFailure = $error;
+                $disconnectFailure = self::safeFailure($error);
             }
         }
         return new TransactionFailure($message, $failure, $rollbackFailure, $disconnectFailure);
