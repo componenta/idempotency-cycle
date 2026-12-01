@@ -219,6 +219,11 @@ an unexpired matching completed record, never for conflicts or owner mutations.
 
 ## Test scope and diagnostics
 
+The concurrency suite also races terminal pruning against a replacement claim,
+and two different fingerprints competing at the exact retention boundary.
+Both workers reach a real database lock barrier before the clock advances;
+assertions verify that only the winning incarnation remains.
+
 The integration suite includes an explicit two-process database lock barrier and
 checks both workers are waiting for a lock before releasing it.
 The transition-race tests advance the logical clock while inspection and renewal

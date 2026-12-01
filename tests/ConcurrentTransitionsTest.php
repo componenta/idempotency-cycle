@@ -3,7 +3,7 @@ declare(strict_types=1);
 
 namespace Componenta\Idempotency\Cycle\Tests;
 
-use Componenta\Idempotency\{Claim, Completed, InProgress, Policy, Request, Unknown};
+use Componenta\Idempotency\{Claim, Completed, Conflict, InProgress, Policy, Request, Unknown};
 use Componenta\Idempotency\Cycle\Tests\Support\Process;
 use Cycle\Database\DatabaseInterface;
 use PHPUnit\Framework\TestCase;
@@ -75,9 +75,67 @@ final class ConcurrentTransitionsTest extends TestCase
         self::assertEquals($result, $store->inspect($request));
     }
 
+    public function testPruningAtRetentionBoundaryCannotDeleteConcurrentReplacement(): void
+    {
+        $this->fixture->advance(86400);
+        $store = $this->fixture->store();
+        $request = Request::fromPayload('concurrency', 'transition', 'body');
+        $replacement = Request::fromPayload('concurrency', 'transition', 'replacement');
+        $claim = $store->acquire($request, new Policy(60, 2));
+        self::assertInstanceOf(Claim::class, $claim);
+        self::assertTrue($store->complete($claim, 'previous result'));
+        self::assertInstanceOf(Completed::class, $store->inspect($request));
+
+        [$pruned, $acquired] = $this->runWhileClockLocked([
+            ['operation' => 'prune', 'attempt' => $claim->attempt->id],
+            ['operation' => 'acquire', 'attempt' => $claim->attempt->id, 'input' => 'replacement'],
+        ], advanceSeconds: 2);
+        // Either prune removes the old row first or the acquire replaces it
+        // first. The new active incarnation must survive both serializations.
+        self::assertContains($pruned, [0, 1]);
+        self::assertSame('claim', $acquired);
+        self::assertSame(Conflict::FingerprintMismatch, $store->inspect($request));
+        self::assertInstanceOf(InProgress::class, $store->inspect($replacement));
+        self::assertFalse($store->complete($claim, 'stale result'));
+        self::assertSame(0, $store->pruneExpired());
+        $this->fixture->advance(60);
+        $unknown = $store->inspect($replacement);
+        self::assertInstanceOf(Unknown::class, $unknown);
+        self::assertNotSame($claim->attempt->id, $unknown->attempt->id);
+        self::assertTrue($store->resolveCompleted($unknown->attempt, 'replacement result'));
+        $result = $store->inspect($replacement);
+        self::assertInstanceOf(Completed::class, $result);
+        self::assertSame('replacement result', $result->payload);
+    }
+
+    public function testCompetingFingerprintsAtRetentionBoundaryHaveExactlyOneWinner(): void
+    {
+        $this->fixture->advance(86400);
+        $store = $this->fixture->store();
+        $request = Request::fromPayload('concurrency', 'transition', 'body');
+        $first = Request::fromPayload('concurrency', 'transition', 'first');
+        $second = Request::fromPayload('concurrency', 'transition', 'second');
+        $claim = $store->acquire($request, new Policy(60, 2));
+        self::assertInstanceOf(Claim::class, $claim);
+        self::assertTrue($store->complete($claim, 'old'));
+
+        $results = $this->runWhileClockLocked([
+            ['operation' => 'acquire', 'attempt' => $claim->attempt->id, 'input' => 'first'],
+            ['operation' => 'acquire', 'attempt' => $claim->attempt->id, 'input' => 'second'],
+        ], advanceSeconds: 2);
+        self::assertContains($results, [['claim', 'conflict'], ['conflict', 'claim']]);
+        [$winner, $loser] = $results[0] === 'claim' ? [$first, $second] : [$second, $first];
+        self::assertInstanceOf(InProgress::class, $store->inspect($winner));
+        self::assertSame(Conflict::FingerprintMismatch, $store->inspect($loser));
+        self::assertSame(Conflict::FingerprintMismatch, $store->inspect($request));
+        self::assertFalse($store->renew($claim));
+        self::assertFalse($store->complete($claim, 'stale'));
+        self::assertSame(0, $store->pruneExpired());
+    }
+
     /**
      * @param list<array<string,string>> $commands Test-only credentials go through stdin, not argv.
-     * @return list<bool|string>
+     * @return list<bool|int|string>
      */
     private function runWhileClockLocked(#[\SensitiveParameter] array $commands, int $advanceSeconds = 0): array
     {
@@ -135,7 +193,7 @@ final class ConcurrentTransitionsTest extends TestCase
             $results = [];
             foreach ($processes as $index => $process) {
                 $result = json_decode($process->readLine(), true, 8, JSON_THROW_ON_ERROR);
-                self::assertTrue(is_bool($result) || is_string($result));
+                self::assertTrue(is_bool($result) || is_int($result) || is_string($result));
                 $process->waitForSuccess();
                 $process->close();
                 unset($processes[$index]);
