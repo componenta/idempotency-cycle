@@ -89,6 +89,14 @@ jobs:
         run: composer analyse
         env:
           COMPOSER: composer.dev.json
+      - name: Verify durability after abrupt PostgreSQL restart
+        if: matrix.php == '8.4' && matrix.postgres == '16'
+        shell: bash
+        run: |
+          set -o pipefail
+          bash tests/Support/crash-durability.sh | tee build/coverage/crash-durability.log
+        env:
+          IDEMPOTENCY_CRASH_CONTAINER: ${{ job.services.postgres.id }}
       - name: Retain coverage evidence
         if: always() && matrix.php == '8.4' && matrix.postgres == '16'
         uses: actions/upload-artifact@v4

@@ -184,6 +184,17 @@ as the exception's previous cause; internal diagnostics retain rollback and
 disconnect errors when present. Driver-only unit tests cover failed ownership
 checks, disconnect postconditions, rejection of unsafe database configuration
 and reuse after a confirmed rollback separately from the real PostgreSQL suite.
+The PHP 8.4 / PostgreSQL 16 CI cell also runs a separate crash-durability
+check: a fresh process commits six records and an advanced logical clock,
+the isolated PostgreSQL service is terminated with SIGKILL and restarted,
+and another process verifies persisted deadlines, binary replay, ownership,
+recovery, retry and pruning. The controller checks the service container
+identity, image, exit code and readiness; its synthetic fixture is private
+and is not uploaded. The log contains no result bytes or owner tokens.
+This is a process/container crash check, not a power-loss, storage-device
+failure or asynchronous replication failover test. Its result must be
+confirmed by an actual CI run.
+
 Driver diagnostics may still contain SQL parameters. Do not log raw exceptions,
 traces or SQL in production; protect error reporting and driver logging.
 
