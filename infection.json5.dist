@@ -1,0 +1,20 @@
+{
+    "source": {
+        "directories": [
+            "src"
+        ]
+    },
+    "timeout": 15,
+    "threads": 2,
+    "mutators": {
+        "@default": true
+    },
+    "timeoutsAsEscaped": true,
+    "testFrameworkExtraArgs": "--filter=/^(?!.*testConcurrentProcessesGrantOnlyOneClaimAndRetainItAfterExit).*(ConnectionFailureTest|CommitConfirmationTest|ConnectionConfigurationTest|RecordTest|PostgresStoreTest|StorageGuardTest|StorageHooksGuardTest|InheritanceGuardTest|ExecutorFailureTest)/",
+    "minMsi": 0,
+    "minCoveredMsi": 0,
+    "logs": {
+        "text": "build/coverage/infection.log",
+        "summaryJson": "build/coverage/infection-summary.json"
+    }
+}

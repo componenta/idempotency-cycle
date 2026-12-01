@@ -32,7 +32,7 @@ jobs:
           --health-timeout 5s
           --health-retries 12
     env:
-      IDEMPOTENCY_CORE_SHA: 76fb064dada3028eb394698318989801dbb9d52e
+      IDEMPOTENCY_CORE_SHA: 825aefe518faa5f966a8a23e8608e9b7e10857ca
       IDEMPOTENCY_TEST_DSN: 'pgsql:host=127.0.0.1;port=5432;dbname=idempotency_test;connect_timeout=3'
       IDEMPOTENCY_TEST_USER: idempotency_test
       IDEMPOTENCY_TEST_PASSWORD: test
@@ -112,6 +112,117 @@ jobs:
           name: coverage-php84-postgres16
           path: |
             adapter/build/coverage/
+            adapter/composer.dev.lock
+          if-no-files-found: warn
+          retention-days: 30
+
+  compatibility:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: idempotency_test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: idempotency_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U idempotency_test -d idempotency_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      IDEMPOTENCY_TEST_DSN: 'pgsql:host=127.0.0.1;port=5432;dbname=idempotency_test;connect_timeout=3'
+      IDEMPOTENCY_TEST_USER: idempotency_test
+      IDEMPOTENCY_TEST_PASSWORD: test
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        resolution: ['current', 'lowest']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: pdo_pgsql, mbstring, dom, xml, xmlwriter
+          tools: composer:v2
+          coverage: none
+      - name: Resolve actual consumer manifest
+        run: |
+          if [ "${{ matrix.resolution }}" = "lowest" ]; then
+            composer update --prefer-lowest --prefer-stable --no-interaction --prefer-dist --no-progress
+          else
+            composer update --no-interaction --prefer-dist --no-progress
+          fi
+          php -r 'require "vendor/autoload.php"; echo "Installed core: ", \Composer\InstalledVersions::getReference("componenta/idempotency"), PHP_EOL;'
+          composer show cycle/database
+      - run: composer check
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: compatibility-${{ matrix.resolution }}
+          path: composer.lock
+          if-no-files-found: warn
+          retention-days: 30
+  mutation:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: idempotency_test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: idempotency_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U idempotency_test -d idempotency_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      IDEMPOTENCY_TEST_DSN: 'pgsql:host=127.0.0.1;port=5432;dbname=idempotency_test;connect_timeout=3'
+      IDEMPOTENCY_TEST_USER: idempotency_test
+      IDEMPOTENCY_TEST_PASSWORD: test
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: adapter
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: adapter
+      - uses: actions/checkout@v4
+        with:
+          repository: componenta/idempotency
+          ref: 825aefe518faa5f966a8a23e8608e9b7e10857ca
+          path: idempotency-core
+          persist-credentials: false
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          extensions: pdo_pgsql, mbstring, dom, xml, xmlwriter
+          tools: composer:v2, infection:0.35.14
+          coverage: pcov
+      - run: php tools/development.php ../idempotency-core
+      - run: composer update --no-interaction --prefer-dist --no-progress
+        env:
+          COMPOSER: composer.dev.json
+      - name: Measure targeted unit and real database mutation baseline
+        run: |
+          mkdir -p build/coverage
+          infection --version
+          infection --no-interaction
+          cat build/coverage/infection-summary.json
+          php -r '$s = json_decode(file_get_contents("build/coverage/infection-summary.json"), true, 512, JSON_THROW_ON_ERROR)["stats"]; if ($s["totalMutantsCount"] < 1 || $s["killedCount"] < 1) { fwrite(STDERR, "Mutation runner produced no demonstrated test kills\n"); exit(1); }'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutation-baseline
+          path: |
+            adapter/build/coverage/infection*
             adapter/composer.dev.lock
           if-no-files-found: warn
           retention-days: 30

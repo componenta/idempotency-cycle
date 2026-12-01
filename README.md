@@ -121,8 +121,11 @@ PostgreSQL; the unit suite exercises injected driver failures.
 
 CI checks out the same reviewed core revision in every matrix job and verifies
 its installed Composer reference before running tests. Other dependencies are
-resolved normally by Composer. The production manifest and its `dev-main`
-constraint are unchanged. To test against a particular local core checkout:
+resolved normally by Composer. Separate current and lowest-resolution jobs use
+the actual production Composer manifest and retain its resolved lock file;
+this detects incompatibilities hidden by a pinned development checkout.
+The production manifest still requires `dev-main` until a stable core release.
+Applications should commit their own lock file and use `composer install`. To test against a particular local core checkout:
 
 ```sh
 php tools/development.php ../idempotency-core
@@ -137,6 +140,17 @@ line, branch and path coverage, HTML and Clover reports, JUnit results, and
 its resolved development lock file as an Actions artifact. Other cells run
 the suite without coverage. A configured report is not evidence that the suite
 passed; inspect the actual run before relying on its metrics.
+
+### Mutation testing
+
+The Infection baseline covers production source with focused unit and real
+PostgreSQL scenarios (transaction boundaries, state transitions, row guards,
+recovery, and result replay). Expensive subprocess/network faults and the seeded
+model remain in the full matrix but are excluded from per-mutant runs. The
+initial mutation baseline retains all scores and escaped mutants; it does not
+claim full-suite mutation coverage or enforce an arbitrary target before the
+baseline is measured. Run `mkdir -p build/coverage && infection --no-interaction`
+with Infection 0.35.14, a coverage driver and the isolated integration database.
 
 ### Correctness-checked performance workload
 
