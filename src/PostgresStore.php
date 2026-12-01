@@ -52,7 +52,7 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
             } else {
                 // In addition to the store clock lock, guard replacement against
                 // an unexpected change of the previously observed incarnation.
-                $changed = $this->connection->execute("UPDATE $this->table SET
+                $changed = $this->connection->execute("UPDATE ONLY $this->table SET
                     fingerprint = :fingerprint, attempt = :attempt, token_hash = :token_hash,
                     state = 'active', deadline = :deadline, lease_seconds = :lease,
                     retention_seconds = :retention, payload = NULL
@@ -133,7 +133,7 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
             $now = $this->connection->now();
             $cursor = $after === null ? '' : " AND (scope, operation_key) > (decode(:scope, 'hex'), decode(:key, 'hex'))";
             $rows = $this->connection->all("SELECT encode(scope, 'hex') AS scope_hex, encode(operation_key, 'hex') AS key_hex, fingerprint, attempt
-                FROM $this->table WHERE state IN ('active', 'unknown') AND (state = 'unknown' OR deadline <= :now)$cursor
+                FROM ONLY $this->table WHERE state IN ('active', 'unknown') AND (state = 'unknown' OR deadline <= :now)$cursor
                 ORDER BY scope, operation_key LIMIT CAST(:limit AS bigint)",
                 ['now' => $now, 'limit' => $limit] + ($after === null ? [] : self::identity($after)));
             $attempts = [];
@@ -156,8 +156,8 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
         self::validateLimit($limit);
         return $this->connection->transaction(function () use ($limit): int {
             $now = $this->connection->now();
-            return $this->connection->execute("DELETE FROM $this->table AS r USING (
-                SELECT scope, operation_key, attempt, state, deadline FROM $this->table
+            return $this->connection->execute("DELETE FROM ONLY $this->table AS r USING (
+                SELECT scope, operation_key, attempt, state, deadline FROM ONLY $this->table
                 WHERE state IN ('completed', 'retryable') AND deadline <= :now
                 ORDER BY deadline, scope, operation_key LIMIT CAST(:limit AS bigint)
             ) AS expired WHERE r.scope = expired.scope AND r.operation_key = expired.operation_key
@@ -199,7 +199,7 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
         if ($payload !== null) {
             $parameters['payload'] = base64_encode($payload);
         }
-        $changed = $this->connection->execute("UPDATE $this->table SET state = :state, deadline = :deadline,
+        $changed = $this->connection->execute("UPDATE ONLY $this->table SET state = :state, deadline = :deadline,
             token_hash = NULL, payload = $payloadExpression
             WHERE scope = decode(:scope, 'hex') AND operation_key = decode(:key, 'hex')
             AND attempt = :old_attempt AND fingerprint = :old_fingerprint
@@ -218,7 +218,7 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
         if ($record->state === $state && $record->deadline === $deadline) {
             return;
         }
-        $changed = $this->connection->execute("UPDATE $this->table SET state = :state, deadline = :deadline
+        $changed = $this->connection->execute("UPDATE ONLY $this->table SET state = :state, deadline = :deadline
             WHERE scope = decode(:scope, 'hex') AND operation_key = decode(:key, 'hex')
             AND attempt = :old_attempt AND fingerprint = :old_fingerprint
             AND state = :old_state AND deadline = :old_deadline
@@ -242,7 +242,7 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
             $parameters['now'] = $now;
         }
         $row = $this->connection->one("SELECT fingerprint, attempt, $token AS token_hash, state, deadline,
-            lease_seconds, retention_seconds, $payload AS payload FROM $this->table
+            lease_seconds, retention_seconds, $payload AS payload FROM ONLY $this->table
             WHERE scope = decode(:scope, 'hex') AND operation_key = decode(:key, 'hex')", $parameters);
         return $row === null ? null : Record::fromRow($request, $row);
     }

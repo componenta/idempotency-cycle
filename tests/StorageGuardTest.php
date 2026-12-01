@@ -146,7 +146,7 @@ final class StorageGuardTest extends TestCase
         $injected = false;
         $table = $this->fixture->table();
         $store = $this->interceptExecute(function (string $sql) use ($table, $other, &$injected): void {
-            if (!str_contains($sql, "UPDATE $table SET state = :state") || $injected) {
+            if (!str_contains($sql, "UPDATE ONLY $table SET state = :state") || $injected) {
                 return;
             }
             $changed = $this->fixture->driver()->execute("UPDATE $table SET token_hash = :hash WHERE attempt = :attempt", [

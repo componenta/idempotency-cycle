@@ -216,23 +216,25 @@ final class Connection
     {
         $table = $this->table('idempotency_clock');
         $records = $this->table('idempotency_records');
-        // The relation locks exclude SET UNLOGGED, replacement and other exclusive DDL
-        // while the following catalog check and operation are in progress.
-        $this->execute("LOCK TABLE $table, $records IN ROW EXCLUSIVE MODE");
-        $relations = $this->one("SELECT count(*) AS total FROM pg_catalog.pg_class
-            WHERE oid IN (CAST(:clock AS pg_catalog.regclass), CAST(:records AS pg_catalog.regclass))
-                AND relkind = 'r' AND relpersistence = 'p'", ['clock' => $table, 'records' => $records]);
+        // Lock the physical tables, not any descendants. Inheritance is unsupported:
+        // a parent's primary key does not constrain inherited rows.
+        $this->execute("LOCK TABLE ONLY $table, ONLY $records IN ROW EXCLUSIVE MODE");
+        $relations = $this->one("SELECT count(*) AS total FROM pg_catalog.pg_class AS r
+            WHERE r.oid IN (CAST(:clock AS pg_catalog.regclass), CAST(:records AS pg_catalog.regclass))
+                AND r.relkind = 'r' AND r.relpersistence = 'p'
+                AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits AS i WHERE i.inhrelid = r.oid)
+                AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits AS i WHERE i.inhparent = r.oid)", ['clock' => $table, 'records' => $records]);
         if (self::integer($relations['total'] ?? null) !== 2) {
-            throw new StoreException('Idempotency requires two permanent, logged PostgreSQL tables.');
+            throw new StoreException('Idempotency requires two permanent, logged PostgreSQL tables without inheritance.');
         }
         // The volatile clock expression is evaluated on the row delivered by the locked CTE,
         // not before waiting for its lock. Keep the existing tuple if time has not advanced.
         $row = $this->one("WITH locked AS MATERIALIZED (
-            SELECT observed FROM $table WHERE singleton = true FOR UPDATE
+            SELECT observed FROM ONLY $table WHERE singleton = true FOR UPDATE
         ) SELECT observed, greatest(observed, floor(extract(epoch FROM clock_timestamp()))::bigint) AS instant FROM locked");
         $observed = self::integer($row['observed'] ?? null);
         $now = self::integer($row['instant'] ?? null);
-        if ($now > $observed && $this->execute("UPDATE $table SET observed = :now WHERE singleton = true", ['now' => $now]) !== 1) {
+        if ($now > $observed && $this->execute("UPDATE ONLY $table SET observed = :now WHERE singleton = true", ['now' => $now]) !== 1) {
             throw new StoreException('Cannot persist the idempotency clock.');
         }
         return $now;

@@ -130,7 +130,10 @@ passed; inspect the actual run before relying on its metrics.
 ## Storage safety requirements
 
 System schemas (including `pg_temp`) are rejected. The adapter checks both tables
-are ordinary permanent logged relations under relation locks, and rejects
+are ordinary permanent logged relations without inheritance parents or children
+under relation locks. The locking, read, update and delete statements explicitly
+target the physical tables with `ONLY`; inherited rows must not participate.
+It rejects
 `fsync=off` or `full_page_writes=off`. Row-level security is disabled locally so a policy that hides a
 record causes an error instead of being mistaken for absence. Do not install
 application triggers, policies or rules on these tables. Use an exclusively
