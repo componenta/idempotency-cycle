@@ -176,7 +176,11 @@ System schemas (including `pg_temp`) are rejected. The adapter checks both table
 are ordinary permanent logged relations without inheritance parents or children,
 triggers, rewrite rules, or row-level security under relation locks. The catalog
 guard rejects all triggers, rules and policies, including dormant ones, and any
-relation with enabled or forced row-level security. Changing the behavior of these
+relation with enabled or forced row-level security. It also checks that the
+clock has an immediate valid primary key on singleton and the records table
+has an immediate valid primary key on (scope, operation_key), in that order.
+This prevents ambiguous identity resolution when a migration removes or
+replaces an essential key. Changing the behavior of these
 physical tables is unsupported. The locking, read, update and delete statements explicitly
 target the physical tables with `ONLY`; inherited rows must not participate.
 It rejects

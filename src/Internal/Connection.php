@@ -270,6 +270,18 @@ final class Connection
         $relations = $this->one("SELECT count(*) AS total FROM pg_catalog.pg_class AS r
             WHERE r.oid IN (CAST(:clock AS pg_catalog.regclass), CAST(:records AS pg_catalog.regclass))
                 AND r.relkind = 'r' AND r.relpersistence = 'p'
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_index AS k
+                    WHERE k.indrelid = r.oid AND k.indisprimary AND k.indisunique
+                        AND k.indisvalid AND k.indisready AND k.indislive AND k.indimmediate
+                        AND k.indnkeyatts = CASE WHEN r.relname = 'idempotency_clock' THEN 1 ELSE 2 END
+                        AND k.indkey[0] = (SELECT a.attnum FROM pg_catalog.pg_attribute AS a
+                            WHERE a.attrelid = r.oid AND NOT a.attisdropped
+                                AND a.attname = CASE WHEN r.relname = 'idempotency_clock' THEN 'singleton' ELSE 'scope' END)
+                        AND (r.relname = 'idempotency_clock' OR k.indkey[1] = (
+                            SELECT a.attnum FROM pg_catalog.pg_attribute AS a
+                            WHERE a.attrelid = r.oid AND NOT a.attisdropped AND a.attname = 'operation_key'))
+                )
                 AND NOT r.relrowsecurity AND NOT r.relforcerowsecurity
                 AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_policy AS p WHERE p.polrelid = r.oid)
                 AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits AS i WHERE i.inhrelid = r.oid)
@@ -277,7 +289,7 @@ final class Connection
                 AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger AS t WHERE t.tgrelid = r.oid)
                 AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite AS w WHERE w.ev_class = r.oid)", ['clock' => $table, 'records' => $records]);
         if (self::integer($relations['total'] ?? null) !== 2) {
-            throw new StoreException('Idempotency requires two permanent, logged PostgreSQL tables without inheritance, triggers or rewrite rules, row-level security or policies.');
+            throw new StoreException('Idempotency requires two permanent, logged PostgreSQL tables without inheritance, triggers or rewrite rules, row-level security or policies, and with the required immediate primary keys.');
         }
         // The volatile clock expression is evaluated on the row delivered by the locked CTE,
         // not before waiting for its lock. Keep the existing tuple if time has not advanced.

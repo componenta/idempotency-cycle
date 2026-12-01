@@ -9,6 +9,73 @@ use PHPUnit\Framework\TestCase;
 
 final class StorageHooksGuardTest extends TestCase
 {
+    /** @return iterable<string,array{string,string,string}> */
+    public static function primaryKeyConfigurations(): iterable
+    {
+        foreach ([
+            'idempotency_clock' => ['singleton', 'observed'],
+            'idempotency_records' => ['scope, operation_key', 'attempt'],
+        ] as $table => [$correct, $wrong]) {
+            yield "$table missing primary key" => [$table, $correct, ''];
+            yield "$table wrong primary key" => [$table, $correct, "PRIMARY KEY ($wrong)"];
+            yield "$table deferrable primary key" => [$table, $correct, "PRIMARY KEY ($correct) DEFERRABLE"];
+        }
+    }
+
+    #[DataProvider('primaryKeyConfigurations')]
+    public function testInvalidIdentityConstraintsPreventAccessEvenWithExistingRecords(
+        string $tableName,
+        string $correct,
+        string $replacement,
+    ): void {
+        $fixture = new Fixture();
+        try {
+            $store = $fixture->store();
+            $policy = new Policy(60, 120);
+            $retained = Request::fromPayload('schema', 'retained', 'body');
+            $new = Request::fromPayload('schema', 'new', 'body');
+            $claim = $store->acquire($retained, $policy);
+            self::assertInstanceOf(Claim::class, $claim);
+            self::assertTrue($store->complete($claim, 'saved result'));
+
+            // A missing identity constraint could permit ambiguous lookups
+            // or replacement of an expired incarnation next to a live one.
+            $table = $fixture->table($tableName);
+            $constraint = $tableName . '_pkey';
+            $driver = $fixture->driver();
+            $driver->execute("ALTER TABLE $table DROP CONSTRAINT $constraint");
+            if ($replacement !== '') {
+                $driver->execute("ALTER TABLE $table ADD CONSTRAINT $constraint $replacement");
+            }
+            $calls = 0;
+            $executor = new Executor($store, $policy);
+            foreach ([$retained, $new] as $request) {
+                try {
+                    $executor->execute($request, static function () use (&$calls): string {
+                        ++$calls;
+                        return 'must not run';
+                    });
+                    self::fail('An invalid identity constraint was accepted.');
+                } catch (StoreException $error) {
+                    self::assertStringContainsString('required immediate primary keys', $error->getMessage());
+                }
+            }
+            self::assertSame(0, $calls);
+            if ($replacement !== '') {
+                $driver->execute("ALTER TABLE $table DROP CONSTRAINT $constraint");
+            }
+            $driver->execute("ALTER TABLE $table ADD CONSTRAINT $constraint PRIMARY KEY ($correct)");
+
+            $result = $store->inspect($retained);
+            self::assertInstanceOf(Completed::class, $result);
+            self::assertSame('saved result', $result->payload);
+            self::assertNull($store->inspect($new));
+            self::assertInstanceOf(Claim::class, $store->acquire($new, $policy));
+        } finally {
+            $fixture->close();
+        }
+    }
+
     /** @return iterable<string,array{string,string}> */
     public static function rowSecurityConfigurations(): iterable
     {
