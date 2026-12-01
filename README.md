@@ -281,6 +281,21 @@ can sanitize it, even with SQL interpolation disabled. Use a dedicated driver
 without a logger (or a strictly redacting logger), disable SQL parameter logging
 and query caching, and never log raw exceptions or traces in production.
 
+Database-server logging is a separate confidentiality boundary. PostgreSQL may
+include the failing row in a constraint error's DETAIL, even when bind-parameter
+logging is disabled and the adapter returns a sanitized exception. Binary
+values in hex or base64 are reversible, not redacted. This behavior is visible
+in the integration suite's deliberately failing constraint test (synthetic data).
+
+Review the dedicated database/runtime role's logging configuration with the DBA:
+use `log_parameter_max_length = 0` and `log_parameter_max_length_on_error = 0`,
+consider `log_error_verbosity = terse` to omit error details, and review SQL
+statement logging, audit extensions, proxies, monitoring and log access.
+These controls reduce disclosure but do not guarantee that all messages or
+third-party logs are free of sensitive values. Do not grant the runtime role
+elevated privileges just to modify logging. The adapter does not change server
+logging settings. See [PostgreSQL error reporting and logging](https://www.postgresql.org/docs/16/runtime-config-logging.html).
+
 ## License
 
 MIT.
