@@ -59,11 +59,11 @@ final class Connection
         $boundaryInvalid = false;
         $commitAttempted = false;
         try {
-            if ($this->driver->getTransactionLevel() !== 0) {
+            if ($this->transactionLevel() !== 0) {
                 throw new StoreException('Idempotency operations require an independent write transaction.');
             }
             $beginAttempted = true;
-            if (!$this->driver->beginTransaction() || $this->driver->getTransactionLevel() !== 1) {
+            if (!$this->driver->beginTransaction() || $this->transactionLevel() !== 1) {
                 throw new StoreException('The driver did not confirm transaction start.');
             }
             $owned = true;
@@ -91,13 +91,13 @@ final class Connection
                 throw new StoreException('PostgreSQL did not confirm a durable synchronous commit mode.');
             }
             $result = $operation();
-            if ($this->driver->getTransactionLevel() !== 1) {
+            if ($this->transactionLevel() !== 1) {
                 // A missing or nested transaction can no longer be resolved safely here.
                 $boundaryInvalid = true;
                 throw new StoreException('The idempotency transaction boundary changed.');
             }
             $commitAttempted = true;
-            if (!$this->driver->commitTransaction() || $this->driver->getTransactionLevel() !== 0) {
+            if (!$this->driver->commitTransaction() || $this->transactionLevel() !== 0) {
                 throw new StoreException('The driver did not confirm commit.');
             }
             // A Cycle driver can report true when its PDO transaction is already absent.
@@ -115,8 +115,8 @@ final class Connection
             }
             if ($owned) {
                 try {
-                    if ($this->driver->getTransactionLevel() !== 1
-                        || !$this->driver->rollbackTransaction() || $this->driver->getTransactionLevel() !== 0) {
+                    if ($this->transactionLevel() !== 1
+                        || !$this->driver->rollbackTransaction() || $this->transactionLevel() !== 0) {
                         throw new StoreException('The driver did not confirm rollback.');
                     }
                 } catch (\Throwable $rollback) {
@@ -128,6 +128,14 @@ final class Connection
         } finally {
             unset($active[$this->driver]);
         }
+    }
+
+    /** Read mutable driver state again after every transaction boundary.
+     * @phpstan-impure
+     */
+    private function transactionLevel(): int
+    {
+        return $this->driver->getTransactionLevel();
     }
 
     /** @param \WeakMap<DriverInterface, true> $unusable */
@@ -147,7 +155,7 @@ final class Connection
         if ($owned) {
             try {
                 $this->driver->disconnect();
-                if ($this->driver->isConnected() || $this->driver->getTransactionLevel() !== 0) {
+                if ($this->driver->isConnected() || $this->transactionLevel() !== 0) {
                     throw new StoreException('The quarantined driver did not confirm disconnection.');
                 }
             } catch (\Throwable $error) {

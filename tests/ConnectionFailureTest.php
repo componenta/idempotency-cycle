@@ -136,6 +136,61 @@ final class ConnectionFailureTest extends TestCase
         );
     }
 
+    /** @return iterable<string,array{int}> */
+    public static function changedLevels(): iterable
+    {
+        yield 'transaction vanished' => [0];
+        yield 'unexpected nested transaction' => [2];
+    }
+
+    #[DataProvider('changedLevels')]
+    public function testChangedBoundaryAfterOperationQuarantinesWithoutCommitting(int $changedLevel): void
+    {
+        $level = 0;
+        $driver = $this->createMock(DriverInterface::class);
+        $driver->method('getType')->willReturn('Postgres');
+        $driver->method('isReadonly')->willReturn(false);
+        $driver->method('getTransactionLevel')->willReturnCallback(static function () use (&$level): int {
+            return $level;
+        });
+        $driver->expects(self::once())->method('beginTransaction')->willReturnCallback(static function () use (&$level): bool {
+            $level = 1;
+            return true;
+        });
+        $driver->method('execute')->willReturn(0);
+        $statement = $this->createMock(StatementInterface::class);
+        $statement->expects(self::once())->method('fetch')->willReturn([
+            'commit_mode' => 'on', 'xid' => '123', 'pid' => 42,
+            'version' => 160000, 'fsync' => 'on', 'full_page_writes' => 'on',
+        ]);
+        $statement->expects(self::once())->method('close');
+        $driver->expects(self::once())->method('query')->willReturn($statement);
+        $driver->expects(self::never())->method('commitTransaction');
+        $driver->expects(self::never())->method('rollbackTransaction');
+        $driver->expects(self::once())->method('disconnect')->willReturnCallback(static function () use (&$level): void {
+            $level = 0;
+        });
+        $driver->method('isConnected')->willReturn(false);
+        $database = $this->database($driver);
+        try {
+            (new Connection($database, 'audit', 1000))->transaction(static function () use (&$level, $changedLevel): string {
+                $level = $changedLevel;
+                return 'must not escape';
+            });
+            self::fail('Changed transaction boundary returned a result.');
+        } catch (TransactionFailure $error) {
+            self::assertInstanceOf(StoreException::class, $error->getPrevious());
+            self::assertStringContainsString('transaction boundary changed', $error->getPrevious()->getMessage());
+            self::assertNull($error->rollbackFailure);
+            self::assertNull($error->disconnectFailure);
+        }
+        $this->expectException(StoreException::class);
+        $this->expectExceptionMessage('Discard this physical write driver');
+        (new Connection($database, 'audit', 1000))->transaction(
+            static fn () => self::fail('Quarantined driver was reused.'),
+        );
+    }
+
     private function database(DriverInterface $driver): DatabaseInterface
     {
         $database = $this->createMock(DatabaseInterface::class);
