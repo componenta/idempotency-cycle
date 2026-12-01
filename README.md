@@ -184,6 +184,10 @@ as the exception's previous cause; internal diagnostics retain rollback and
 disconnect errors when present. Driver-only unit tests cover failed ownership
 checks, disconnect postconditions, rejection of unsafe database configuration
 and reuse after a confirmed rollback separately from the real PostgreSQL suite.
+The Unix subprocess helper uses nonblocking pipes and monotonic deadlines for
+worker responses and exit, drains diagnostics, and bounds buffered output.
+Database-free tests exercise real child PHP processes, including hung workers,
+partial replies, excessive output and nonzero exit codes.
 The PHP 8.4 / PostgreSQL 16 CI cell also runs a separate crash-durability
 check: a fresh process commits six records and an advanced logical clock,
 the isolated PostgreSQL service is terminated with SIGKILL and restarted,

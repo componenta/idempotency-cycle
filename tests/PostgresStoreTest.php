@@ -5,6 +5,7 @@ namespace Componenta\Idempotency\Cycle\Tests;
 
 use Componenta\Idempotency\{Attempt, Claim, Completed, Conflict, Executor, InProgress, Policy, Request, Retryable, StoreException, Unknown};
 use Componenta\Idempotency\Cycle\{PostgresStore, Schema};
+use Componenta\Idempotency\Cycle\Tests\Support\Process;
 use Cycle\Database\DatabaseInterface;
 use PHPUnit\Framework\TestCase;
 
@@ -447,23 +448,15 @@ final class PostgresStoreTest extends TestCase
             $holder->execute('UPDATE ' . $this->fixture->table('idempotency_clock') . ' SET observed = observed');
             $pids = [];
             for ($i = 0; $i < 2; ++$i) {
-                $process = proc_open([PHP_BINARY, __DIR__ . '/worker.php', $this->fixture->schema],
-                    [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
-                if (!is_resource($process)) {
-                    self::fail('Could not launch independent acquisition worker.');
-                }
-                $processes[] = [$process, $pipes];
-                stream_set_timeout($pipes[1], 10);
-                stream_set_timeout($pipes[2], 10);
-                $line = fgets($pipes[1]);
-                self::assertIsString($line);
+                $process = new Process([PHP_BINARY, __DIR__ . '/worker.php', $this->fixture->schema]);
+                $processes[] = $process;
+                $line = $process->readLine();
                 self::assertMatchesRegularExpression('/\A[1-9][0-9]*\n\z/', $line);
                 $pids[] = (int) trim($line);
             }
             self::assertNotSame($pids[0], $pids[1]);
-            foreach ($processes as [$process, $pipes]) {
-                fwrite($pipes[0], "go\n");
-                fclose($pipes[0]);
+            foreach ($processes as $process) {
+                $process->send("go\n");
             }
             // Verify actual overlapping contention, rather than relying on process launch timing.
             $deadline = hrtime(true) + 10_000_000_000;
@@ -487,15 +480,11 @@ final class PostgresStoreTest extends TestCase
             self::assertTrue($holder->rollbackTransaction());
             $held = false;
             $results = [];
-            foreach ($processes as $index => [$process, $pipes]) {
-                $output = stream_get_contents($pipes[1]);
-                $error = stream_get_contents($pipes[2]);
-                fclose($pipes[1]);
-                fclose($pipes[2]);
-                $exit = proc_close($process);
+            foreach ($processes as $index => $process) {
+                $results[] = trim($process->readLine());
+                $process->waitForSuccess();
+                $process->close();
                 unset($processes[$index]);
-                self::assertSame(0, $exit, (string) $error);
-                $results[] = trim((string) $output);
             }
             sort($results);
             self::assertSame(['claim', 'in-progress'], $results);
@@ -503,14 +492,8 @@ final class PostgresStoreTest extends TestCase
             if ($held) {
                 $holder->rollbackTransaction();
             }
-            foreach ($processes as [$process, $pipes]) {
-                proc_terminate($process);
-                foreach ($pipes as $pipe) {
-                    if (is_resource($pipe)) {
-                        fclose($pipe);
-                    }
-                }
-                proc_close($process);
+            foreach ($processes as $process) {
+                $process->close();
             }
         }
         $request = Request::fromPayload('concurrency', 'same-key', 'same-body');

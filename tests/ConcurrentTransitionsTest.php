@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace Componenta\Idempotency\Cycle\Tests;
 
 use Componenta\Idempotency\{Claim, Completed, InProgress, Policy, Request, Unknown};
+use Componenta\Idempotency\Cycle\Tests\Support\Process;
 use Cycle\Database\DatabaseInterface;
 use PHPUnit\Framework\TestCase;
 
@@ -88,25 +89,18 @@ final class ConcurrentTransitionsTest extends TestCase
             $clock = $this->fixture->table('idempotency_clock');
             self::assertSame(1, $holder->execute("UPDATE $clock SET observed = observed"));
             $pids = [];
-            foreach ($commands as $index => $command) {
-                $process = proc_open([PHP_BINARY, __DIR__ . '/Support/transition-worker.php', $this->fixture->schema],
-                    [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
-                self::assertIsResource($process);
-                $processes[$index] = [$process, $pipes];
-                stream_set_timeout($pipes[1], 10);
-                stream_set_timeout($pipes[2], 10);
-                $line = fgets($pipes[1]);
-                self::assertIsString($line);
+            foreach (array_keys($commands) as $index) {
+                $process = new Process([PHP_BINARY, __DIR__ . '/Support/transition-worker.php', $this->fixture->schema]);
+                $processes[$index] = $process;
+                $line = $process->readLine();
                 self::assertMatchesRegularExpression('/\A[1-9][0-9]*\n\z/', $line);
                 $pids[] = (int) trim($line);
             }
 
             self::assertCount(2, $pids);
             self::assertNotSame($pids[0], $pids[1]);
-            foreach ($processes as $index => [$process, $pipes]) {
-                $message = json_encode($commands[$index], JSON_THROW_ON_ERROR) . "\n";
-                self::assertSame(strlen($message), fwrite($pipes[0], $message));
-                fclose($pipes[0]);
+            foreach ($processes as $index => $process) {
+                $process->send(json_encode($commands[$index], JSON_THROW_ON_ERROR) . "\n");
             }
 
             // Both database sessions must be blocked before changing the clock.
@@ -139,25 +133,11 @@ final class ConcurrentTransitionsTest extends TestCase
             $held = false;
 
             $results = [];
-            foreach ($processes as $index => [$process, $pipes]) {
-                $line = fgets($pipes[1]);
-                self::assertIsString($line, 'Transition worker did not report a result.');
-                $result = json_decode($line, true, 8, JSON_THROW_ON_ERROR);
+            foreach ($processes as $index => $process) {
+                $result = json_decode($process->readLine(), true, 8, JSON_THROW_ON_ERROR);
                 self::assertTrue(is_bool($result) || is_string($result));
-                $exitDeadline = hrtime(true) + 5_000_000_000;
-                do {
-                    $status = proc_get_status($process);
-                    if (!$status['running']) {
-                        break;
-                    }
-                    usleep(10000);
-                } while (hrtime(true) < $exitDeadline);
-                self::assertFalse($status['running'], 'Transition worker did not exit.');
-                $error = stream_get_contents($pipes[2]);
-                self::assertSame(0, $status['exitcode'], (string) $error);
-                fclose($pipes[1]);
-                fclose($pipes[2]);
-                proc_close($process);
+                $process->waitForSuccess();
+                $process->close();
                 unset($processes[$index]);
                 $results[] = $result;
             }
@@ -166,16 +146,8 @@ final class ConcurrentTransitionsTest extends TestCase
             if ($held && $holder->getTransactionLevel() > 0) {
                 $holder->rollbackTransaction();
             }
-            foreach ($processes as [$process, $pipes]) {
-                if (proc_get_status($process)['running']) {
-                    proc_terminate($process, 9);
-                }
-                foreach ($pipes as $pipe) {
-                    if (is_resource($pipe)) {
-                        fclose($pipe);
-                    }
-                }
-                proc_close($process);
+            foreach ($processes as $process) {
+                $process->close();
             }
         }
     }

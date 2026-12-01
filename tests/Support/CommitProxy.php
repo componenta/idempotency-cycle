@@ -6,10 +6,7 @@ namespace Componenta\Idempotency\Cycle\Tests\Support;
 /** Owns a single-use loopback protocol relay for a disposable database. */
 final class CommitProxy
 {
-    /** @var resource|null */
-    private $process = null;
-    /** @var array<int,resource> */
-    private array $pipes = [];
+    private ?Process $process = null;
     public readonly string $dsn;
 
     public function __construct(string $mode, int $commitNumber = 1)
@@ -53,14 +50,7 @@ final class CommitProxy
             || preg_match('/\A[0-9]{1,5}\z/', $port) !== 1 || (int) $port < 1 || (int) $port > 65535) {
             throw new \RuntimeException('The relay requires a simple explicit TCP host and valid port in IDEMPOTENCY_TEST_DSN.');
         }
-        $this->process = proc_open(
-            [PHP_BINARY, __DIR__ . '/commit-proxy.php', $host, $port, $mode, (string) $commitNumber],
-            [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
-            $this->pipes,
-        );
-        if (!is_resource($this->process)) {
-            throw new \RuntimeException('Could not start the test protocol relay.');
-        }
+        $this->process = new Process([PHP_BINARY, __DIR__ . '/commit-proxy.php', $host, $port, $mode, (string) $commitNumber]);
         try {
             $ready = $this->read();
             if (!isset($ready['port']) || !is_int($ready['port']) || $ready['port'] < 1 || $ready['port'] > 65535) {
@@ -78,12 +68,7 @@ final class CommitProxy
     /** @return array<string,mixed> */
     public function read(): array
     {
-        stream_set_timeout($this->pipes[1], 10);
-        $line = fgets($this->pipes[1]);
-        if ($line === false) {
-            stream_set_blocking($this->pipes[2], false);
-            throw new \RuntimeException('Test relay response missing: ' . stream_get_contents($this->pipes[2]));
-        }
+        $line = ($this->process ?? throw new \LogicException('The test relay is closed.'))->readLine();
         $response = json_decode($line, true, 8, JSON_THROW_ON_ERROR);
         if (!is_array($response)) {
             throw new \RuntimeException('Invalid test relay response.');
@@ -93,18 +78,7 @@ final class CommitProxy
 
     public function close(): void
     {
-        if (!is_resource($this->process)) {
-            return;
-        }
-        if (proc_get_status($this->process)['running']) {
-            proc_terminate($this->process);
-        }
-        foreach ($this->pipes as $pipe) {
-            if (is_resource($pipe)) {
-                fclose($pipe);
-            }
-        }
-        proc_close($this->process);
+        $this->process?->close();
         $this->process = null;
     }
 
