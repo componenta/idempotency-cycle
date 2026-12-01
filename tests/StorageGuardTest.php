@@ -3,12 +3,13 @@ declare(strict_types=1);
 
 namespace Componenta\Idempotency\Cycle\Tests;
 
-use Componenta\Idempotency\{Attempt, Claim, Completed, Executor, InProgress, Policy, Request, StoreException};
+use Componenta\Idempotency\{Attempt, Claim, Completed, Conflict, Executor, InProgress, Policy, Request, StoreException};
 use Componenta\Idempotency\Cycle\PostgresStore;
 use Componenta\Idempotency\Cycle\Internal\Connection;
 use Cycle\Database\Database;
 use Cycle\Database\DatabaseInterface;
 use Cycle\Database\Driver\DriverInterface;
+use Cycle\Database\StatementInterface;
 use PHPUnit\Framework\TestCase;
 
 final class StorageGuardTest extends TestCase
@@ -183,6 +184,99 @@ final class StorageGuardTest extends TestCase
         self::assertSame($before, $readSettings());
         self::assertTrue($store->complete($claim, ''));
         self::assertSame($before, $readSettings());
+    }
+
+    public function testRecordReadsOnlyTransferResultBytesAndOwnershipWhenRequired(): void
+    {
+        $this->fixture->advance(86400);
+        $policy = new Policy(60, 120);
+        $request = Request::fromPayload('projection', 'result', 'input');
+        $conflict = Request::fromPayload('projection', 'result', 'other input');
+        $payload = str_repeat("\0\xff", 65536);
+        $claim = $this->fixture->store()->acquire($request, $policy);
+        self::assertInstanceOf(Claim::class, $claim);
+
+        // Observe actual PostgreSQL result rows, not SQL spelling or timing.
+        // Leave the normal transaction, storage, and commit path intact.
+        $projections = [];
+        $real = $this->fixture->connection()->getDriver(DatabaseInterface::WRITE);
+        $driver = $this->createStub(DriverInterface::class);
+        $driver->method('getType')->willReturn('Postgres');
+        $driver->method('isReadonly')->willReturn(false);
+        $driver->method('getTransactionLevel')->willReturnCallback($real->getTransactionLevel(...));
+        $driver->method('beginTransaction')->willReturnCallback($real->beginTransaction(...));
+        $driver->method('rollbackTransaction')->willReturnCallback($real->rollbackTransaction(...));
+        $driver->method('commitTransaction')->willReturnCallback($real->commitTransaction(...));
+        $driver->method('execute')->willReturnCallback($real->execute(...));
+        $table = $this->fixture->table();
+        $driver->method('query')->willReturnCallback(function (string $sql, array $parameters = []) use ($real, $table, &$projections): StatementInterface {
+            $statement = $real->query($sql, $parameters);
+            if (!str_contains($sql, "FROM ONLY $table") || !isset($parameters['scope'], $parameters['key'])) {
+                return $statement;
+            }
+            $observed = $this->createStub(StatementInterface::class);
+            $observed->method('fetch')->willReturnCallback(static function () use ($statement, &$projections): mixed {
+                $row = $statement->fetch();
+                if (is_array($row)) {
+                    self::assertArrayHasKey('token_hash', $row);
+                    self::assertArrayHasKey('payload', $row);
+                    $projections[] = [$row['state'], $row['token_hash'], $row['payload']];
+                }
+                return $row;
+            });
+            $observed->method('close')->willReturnCallback($statement->close(...));
+            return $observed;
+        });
+        $database = $this->createMock(DatabaseInterface::class);
+        $database->expects(self::once())->method('getDriver')->with(DatabaseInterface::WRITE)->willReturn($driver);
+        $store = new PostgresStore($database, $this->fixture->schema);
+        $hash = hash('sha256', $claim->token());
+
+        self::assertInstanceOf(InProgress::class, $store->inspect($request));
+        self::assertInstanceOf(InProgress::class, $store->acquire($request, $policy));
+        self::assertTrue($store->renew($claim));
+        self::assertTrue($store->complete($claim, $payload));
+
+        $result = $store->inspect($request);
+        self::assertInstanceOf(Completed::class, $result);
+        self::assertSame($payload, $result->payload);
+        self::assertEquals($result, $store->acquire($request, $policy));
+        self::assertSame(Conflict::FingerprintMismatch, $store->inspect($conflict));
+        self::assertSame(Conflict::FingerprintMismatch, $store->acquire($conflict, $policy));
+        self::assertFalse($store->complete($claim, 'stale owner'));
+        self::assertFalse($store->resolveCompleted($claim->attempt, 'stale recovery'));
+
+        $this->fixture->advance(120);
+        self::assertNull($store->inspect($request));
+        $replacement = $store->acquire($request, $policy);
+        self::assertInstanceOf(Claim::class, $replacement);
+        self::assertTrue($store->markUnknown($replacement));
+        self::assertTrue($store->resolveCompleted($replacement->attempt, 'recovered'));
+
+        $replacementHash = hash('sha256', $replacement->token());
+        $expected = [
+            ['active', null, false], ['active', null, false],
+            ['active', $hash, false], ['active', $hash, false],
+            ['completed', null, true], ['completed', null, true],
+            ['completed', null, false], ['completed', null, false],
+            ['completed', null, false], ['completed', null, false],
+            ['completed', null, false], ['completed', null, false],
+            ['active', $replacementHash, false], ['unknown', $replacementHash, false],
+        ];
+        self::assertCount(count($expected), $projections);
+        foreach ($expected as $index => [$state, $owner, $resultBytes]) {
+            self::assertSame($state, $projections[$index][0], "Read $index: state");
+            self::assertSame($owner, $projections[$index][1], "Read $index: owner projection");
+            if ($resultBytes) {
+                self::assertIsString($projections[$index][2]);
+                self::assertSame($payload, base64_decode($projections[$index][2], true), "Read $index: exact result");
+            } else {
+                self::assertNull($projections[$index][2], "Read $index: unnecessary result projection");
+            }
+        }
+        $recovered = $this->fixture->store()->inspect($request);
+        self::assertInstanceOf(Completed::class, $recovered);
+        self::assertSame('recovered', $recovered->payload);
     }
 
     public function testUnexpectedInsertCannotReplaceAnotherAttempt(): void
