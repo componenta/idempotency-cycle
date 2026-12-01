@@ -192,7 +192,7 @@ again. The relay is test-only and uses cleartext on loopback; configure a simple
 explicit TCP test DSN and never use this fixture with production data. The test role must be able to inspect and terminate its own
 sessions in the isolated test database. Store/record debug output omits
 credentials and results; sensitive callback arguments are redacted in PHP traces.
-A seeded 500-step differential test compares the SQL adapter with the core's
+Four seeded 1,000-step differential tests compare the SQL adapter with the core's
 MemoryStore reference under the same logical clock, including stale ownership,
 conflicts, pagination and retention.
 Fault tests also leave an owned transaction open deliberately on failed COMMIT

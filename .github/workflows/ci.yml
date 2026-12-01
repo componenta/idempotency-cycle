@@ -78,7 +78,7 @@ jobs:
         if: matrix.php == '8.4' && matrix.postgres == '16'
         run: |
           mkdir -p build/coverage
-          vendor/bin/phpunit --path-coverage --coverage-text --show-uncovered-for-coverage-text \
+          vendor/bin/phpunit --display-phpunit-notices --path-coverage --coverage-text --show-uncovered-for-coverage-text \
             --coverage-clover build/coverage/clover.xml \
             --coverage-html build/coverage/html \
             --log-junit build/coverage/junit.xml

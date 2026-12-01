@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace Componenta\Idempotency\Cycle\Tests;
 
 use Componenta\Idempotency\{Attempt, Claim, Completed, Conflict, InProgress, MemoryStore, Policy, Request, Retryable, Unknown};
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Psr\Clock\ClockInterface;
 use Random\Engine\Mt19937;
@@ -18,8 +19,20 @@ final class StoreConformanceTest extends TestCase
     /** @var array<string, string> */
     private array $attemptIds = [];
 
-    public function testSeededTransitionsAgreeWithTheCoreReference(): void
+    /** @return iterable<string,array{int}> */
+    public static function seeds(): iterable
     {
+        yield 'original' => [0x1D3A];
+        yield 'low' => [9];
+        yield 'different' => [2026];
+        yield 'large' => [314159];
+    }
+
+    #[DataProvider('seeds')]
+    public function testSeededTransitionsAgreeWithTheCoreReference(int $seed): void
+    {
+        $this->claims = [];
+        $this->attemptIds = [];
         $fixture = new Fixture();
         try {
             // Pin database time ahead of wall time, so both stores use exactly
@@ -41,7 +54,7 @@ final class StoreConformanceTest extends TestCase
             };
             $memory = new MemoryStore($clock);
             $stores = [$fixture->store(), $fixture->store()];
-            $random = new Randomizer(new Mt19937(0x1D3A));
+            $random = new Randomizer(new Mt19937($seed));
             $requests = [];
             foreach (["\0", 'a', "a\0", "\xff"] as $scope) {
                 foreach (["\0", 'k'] as $key) {
@@ -51,7 +64,7 @@ final class StoreConformanceTest extends TestCase
                 }
             }
 
-            for ($step = 0; $step < 500; ++$step) {
+            for ($step = 0; $step < 1000; ++$step) {
                 $store = $stores[$random->getInt(0, 1)];
                 $request = $requests[$random->getInt(0, count($requests) - 1)];
                 $policy = new Policy($random->getInt(1, 15), $random->getInt(1, 25));
@@ -110,7 +123,7 @@ final class StoreConformanceTest extends TestCase
 
                 // Compare externally visible state for every identity and both fingerprints
                 // periodically; this also checks that cleanup never removes live/unknown work.
-                if ($step % 10 === 0 || $step === 499) {
+                if ($step % 10 === 0 || $step === 999) {
                     foreach ($requests as $candidate) {
                         $this->assertStatus($memory->inspect($candidate), $store->inspect($candidate), $step);
                     }
