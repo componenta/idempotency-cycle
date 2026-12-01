@@ -51,7 +51,7 @@ jobs:
           php-version: ${{ matrix.php }}
           extensions: pdo_pgsql, mbstring, dom, xml, xmlwriter
           tools: composer:v2
-          coverage: none
+          coverage: ${{ matrix.php == '8.4' && matrix.postgres == '16' && 'xdebug' || 'none' }}
       - run: composer validate --strict
       - run: |
           test "$(git -C ../idempotency-core rev-parse HEAD)" = "$IDEMPOTENCY_CORE_SHA"
@@ -69,6 +69,33 @@ jobs:
           }
           echo "Verified core revision: ", $actual, PHP_EOL;
           '
-      - run: composer check
+      - name: Run tests and static analysis
+        if: matrix.php != '8.4' || matrix.postgres != '16'
+        run: composer check
         env:
           COMPOSER: composer.dev.json
+      - name: Collect coverage and test results
+        if: matrix.php == '8.4' && matrix.postgres == '16'
+        run: |
+          mkdir -p build/coverage
+          vendor/bin/phpunit --path-coverage --coverage-text --show-uncovered-for-coverage-text \
+            --coverage-clover build/coverage/clover.xml \
+            --coverage-html build/coverage/html \
+            --log-junit build/coverage/junit.xml
+        env:
+          XDEBUG_MODE: coverage
+      - name: Run static analysis
+        if: matrix.php == '8.4' && matrix.postgres == '16'
+        run: composer analyse
+        env:
+          COMPOSER: composer.dev.json
+      - name: Retain coverage evidence
+        if: always() && matrix.php == '8.4' && matrix.postgres == '16'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-php84-postgres16
+          path: |
+            adapter/build/coverage/
+            adapter/composer.dev.lock
+          if-no-files-found: warn
+          retention-days: 30

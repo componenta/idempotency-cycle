@@ -120,7 +120,12 @@ COMPOSER=composer.dev.json composer check
 ```
 
 The generated root uses a path repository, leaving `composer.json` untouched.
-Keep the development manifest and lock file local; they contain a checkout path.
+Keep the development manifest and lock file out of Git; they contain a checkout
+path. One existing CI matrix cell (PHP 8.4 / PostgreSQL 16) collects Xdebug
+line, branch and path coverage, HTML and Clover reports, JUnit results, and
+its resolved development lock file as an Actions artifact. Other cells run
+the suite without coverage. A configured report is not evidence that the suite
+passed; inspect the actual run before relying on its metrics.
 
 ## Storage safety requirements
 
@@ -177,7 +182,8 @@ or ROLLBACK and verify that the adapter disconnects the session and a separate
 connection can make progress. Cleanup failure never replaces the original error
 as the exception's previous cause; internal diagnostics retain rollback and
 disconnect errors when present. Driver-only unit tests cover failed ownership
-checks and disconnect postconditions separately from the real PostgreSQL suite.
+checks, disconnect postconditions, rejection of unsafe database configuration
+and reuse after a confirmed rollback separately from the real PostgreSQL suite.
 Driver diagnostics may still contain SQL parameters. Do not log raw exceptions,
 traces or SQL in production; protect error reporting and driver logging.
 

@@ -3,3 +3,4 @@
 /.phpunit.cache/
 /composer.dev.json
 /composer.dev.lock
+/build/coverage/
