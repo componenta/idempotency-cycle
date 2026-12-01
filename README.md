@@ -96,9 +96,7 @@ Tests require a disposable PostgreSQL database and permission to create/drop
 randomly named schemas. Never point them at production. CI provisions a database
 and runs the integration suite; no in-memory substitutes are used.
 
-MIT.
-
-### Storage safety requirements
+## Storage safety requirements
 
 System schemas (including `pg_temp`) are rejected. The adapter checks both tables
 are ordinary permanent logged relations under relation locks, and rejects
@@ -113,3 +111,19 @@ in the same PHP process. Do not share that driver with concurrent application
 code. The logical clock is locked on every operation, but its stored value is
 updated only when the observed second advances. Replay bytes are read only for
 an unexpired matching completed record, never for conflicts or owner mutations.
+
+## Test scope and diagnostics
+
+The integration suite includes an explicit two-process database lock barrier and
+checks both workers are waiting for a lock before releasing it. Fault tests
+terminate the actual PostgreSQL backend before or after a commit, and separately
+simulate a driver losing an acknowledgement. These are not a wire-level COMMIT
+packet-loss relay. The test role must be able to inspect and terminate its own
+sessions in the isolated test database. Store/record debug output omits
+credentials and results; sensitive callback arguments are redacted in PHP traces.
+Driver diagnostics may still contain SQL parameters. Do not log raw exceptions,
+traces or SQL in production; protect error reporting and driver logging.
+
+## License
+
+MIT.

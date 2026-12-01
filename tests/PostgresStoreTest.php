@@ -315,10 +315,47 @@ final class PostgresStoreTest extends TestCase
         self::assertNull($small->inspect($request));
     }
 
+    public function testSensitiveCallbacksAreRedactedInExceptionTraces(): void
+    {
+        $store = $this->fixture->store(0);
+        $request = Request::fromPayload('scope', 'redaction', 'body');
+        $claim = $store->acquire($request, $this->policy);
+        self::assertInstanceOf(Claim::class, $claim);
+        $previous = ini_get('zend.exception_ignore_args');
+        self::assertNotFalse(ini_set('zend.exception_ignore_args', '0'));
+        try {
+            $store->complete($claim, 'private result');
+            self::fail('Oversized payload was accepted.');
+        } catch (StoreException $e) {
+            $checked = [];
+            foreach ($e->getTrace() as $frame) {
+                $method = $frame['function'] ?? null;
+                if ($method === 'transaction' || $method === 'ownerMutation') {
+                    $args = $frame['args'] ?? [];
+                    self::assertNotEmpty($args);
+                    foreach ($args as $argument) {
+                        self::assertInstanceOf(\SensitiveParameterValue::class, $argument);
+                    }
+                    $checked[] = $method;
+                }
+            }
+            self::assertContains('transaction', $checked);
+            self::assertContains('ownerMutation', $checked);
+        } finally {
+            ini_set('zend.exception_ignore_args', (string) $previous);
+        }
+        self::assertInstanceOf(InProgress::class, $store->inspect($request));
+    }
+
     public function testConcurrentProcessesGrantOnlyOneClaimAndRetainItAfterExit(): void
     {
         $processes = [];
+        $holder = $this->fixture->connection()->getDriver(DatabaseInterface::WRITE);
+        self::assertTrue($holder->beginTransaction());
+        $held = true;
         try {
+            $holder->execute('UPDATE ' . $this->fixture->table('idempotency_clock') . ' SET observed = observed');
+            $pids = [];
             for ($i = 0; $i < 2; ++$i) {
                 $process = proc_open([PHP_BINARY, __DIR__ . '/worker.php', $this->fixture->schema],
                     [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
@@ -326,11 +363,39 @@ final class PostgresStoreTest extends TestCase
                     self::fail('Could not launch independent acquisition worker.');
                 }
                 $processes[] = [$process, $pipes];
+                stream_set_timeout($pipes[1], 10);
+                stream_set_timeout($pipes[2], 10);
+                $line = fgets($pipes[1]);
+                self::assertIsString($line);
+                self::assertMatchesRegularExpression('/\A[1-9][0-9]*\n\z/', $line);
+                $pids[] = (int) trim($line);
             }
+            self::assertNotSame($pids[0], $pids[1]);
             foreach ($processes as [$process, $pipes]) {
                 fwrite($pipes[0], "go\n");
                 fclose($pipes[0]);
             }
+            // Verify actual overlapping contention, rather than relying on process launch timing.
+            $deadline = hrtime(true) + 10_000_000_000;
+            do {
+                $statement = $this->fixture->driver()->query(
+                    "SELECT count(*) FROM pg_catalog.pg_stat_activity
+                     WHERE pid IN (:first, :second) AND wait_event_type = 'Lock'",
+                    ['first' => $pids[0], 'second' => $pids[1]],
+                );
+                try {
+                    $blocked = (int) $statement->fetchColumn();
+                } finally {
+                    $statement->close();
+                }
+                if ($blocked === 2) {
+                    break;
+                }
+                usleep(10000);
+            } while (hrtime(true) < $deadline);
+            self::assertSame(2, $blocked, 'Both workers must reach the database lock barrier.');
+            self::assertTrue($holder->rollbackTransaction());
+            $held = false;
             $results = [];
             foreach ($processes as $index => [$process, $pipes]) {
                 $output = stream_get_contents($pipes[1]);
@@ -345,6 +410,9 @@ final class PostgresStoreTest extends TestCase
             sort($results);
             self::assertSame(['claim', 'in-progress'], $results);
         } finally {
+            if ($held) {
+                $holder->rollbackTransaction();
+            }
             foreach ($processes as [$process, $pipes]) {
                 proc_terminate($process);
                 foreach ($pipes as $pipe) {

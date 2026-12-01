@@ -13,7 +13,7 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
     private readonly string $table;
 
     public function __construct(
-        DatabaseInterface $database,
+        #[\SensitiveParameter] DatabaseInterface $database,
         string $schema = 'public',
         int $timeoutMilliseconds = 5000,
         private readonly int $maxPayloadBytes = 16777216,
@@ -152,7 +152,7 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
     }
 
     /** @param callable(Record,int):bool $mutation */
-    private function ownerMutation(#[\SensitiveParameter] Claim $claim, callable $mutation): bool
+    private function ownerMutation(#[\SensitiveParameter] Claim $claim, #[\SensitiveParameter] callable $mutation): bool
     {
         return $this->connection->transaction(function () use ($claim, $mutation): bool {
             $now = $this->connection->now();
@@ -162,7 +162,7 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
     }
 
     /** @param callable(Record,int):bool $mutation */
-    private function recoveryMutation(Attempt $attempt, callable $mutation): bool
+    private function recoveryMutation(Attempt $attempt, #[\SensitiveParameter] callable $mutation): bool
     {
         return $this->connection->transaction(function () use ($attempt, $mutation): bool {
             $now = $this->connection->now();
@@ -240,6 +240,12 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
         if ($limit < 1) {
             throw new \InvalidArgumentException('Limit must be positive.');
         }
+    }
+
+    /** @return array{maxPayloadBytes:int} */
+    public function __debugInfo(): array
+    {
+        return ['maxPayloadBytes' => $this->maxPayloadBytes];
     }
 
     private function __clone() {}

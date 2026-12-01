@@ -18,7 +18,7 @@ final class Connection
     private static ?\WeakMap $activeDrivers = null;
 
     public function __construct(
-        DatabaseInterface $database,
+        #[\SensitiveParameter] DatabaseInterface $database,
         private readonly string $schema,
         private readonly int $timeoutMilliseconds,
     ) {
@@ -43,7 +43,7 @@ final class Connection
      * @param callable(): T $operation
      * @return T
      */
-    public function transaction(callable $operation): mixed
+    public function transaction(#[\SensitiveParameter] callable $operation): mixed
     {
         $unusable = self::$unusableDrivers ??= new \WeakMap();
         $active = self::$activeDrivers ??= new \WeakMap();
@@ -63,7 +63,7 @@ final class Connection
             }
             $beginAttempted = true;
             $begun = $this->driver->beginTransaction();
-            if (!$begun) {
+            if (!$begun || $this->driver->getTransactionLevel() !== 1) {
                 throw new StoreException('The driver did not confirm transaction start.');
             }
             $this->execute('SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE');
@@ -88,8 +88,14 @@ final class Connection
                 throw new StoreException('Durable idempotency requires PostgreSQL fsync=on.');
             }
             $result = $operation();
+            if ($this->driver->getTransactionLevel() !== 1) {
+                // A missing or nested transaction can no longer be resolved safely here.
+                $unusable[$this->driver] = true;
+                $begun = false;
+                throw new StoreException('The idempotency transaction boundary changed; discard this write driver.');
+            }
             $commitAttempted = true;
-            if (!$this->driver->commitTransaction()) {
+            if (!$this->driver->commitTransaction() || $this->driver->getTransactionLevel() !== 0) {
                 throw new StoreException('The driver did not confirm commit.');
             }
             // A Cycle driver can report true when its PDO transaction is already absent.
@@ -107,7 +113,8 @@ final class Connection
             }
             if ($begun) {
                 try {
-                    if (!$this->driver->rollbackTransaction()) {
+                    if ($this->driver->getTransactionLevel() !== 1
+                        || !$this->driver->rollbackTransaction() || $this->driver->getTransactionLevel() !== 0) {
                         throw new StoreException('The driver did not confirm rollback.');
                     }
                 } catch (\Throwable $rollback) {
@@ -119,6 +126,12 @@ final class Connection
         } finally {
             unset($active[$this->driver]);
         }
+    }
+
+    /** @return array{schema:string,timeoutMilliseconds:int} */
+    public function __debugInfo(): array
+    {
+        return ['schema' => $this->schema, 'timeoutMilliseconds' => $this->timeoutMilliseconds];
     }
 
     public function table(string $name): string

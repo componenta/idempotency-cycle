@@ -82,9 +82,8 @@ final class Fixture
     {
         foreach ($this->databases as $database) {
             $driver = $database->getDriver(DatabaseInterface::WRITE);
-            if ($driver->getTransactionLevel() > 0) {
-                $driver->rollbackTransaction();
-            }
+            // The fixture owns these sessions. Disconnect also discards transactions
+            // on a backend terminated by a fault test, without attempting another SQL call.
             $driver->disconnect();
         }
         try {

@@ -34,6 +34,12 @@ final readonly class Record
             Connection::integer($row['lease_seconds'] ?? null), Connection::integer($row['retention_seconds'] ?? null), $token, $payload);
     }
 
+    /** @return array{state:string,deadline:int} */
+    public function __debugInfo(): array
+    {
+        return ['state' => $this->state, 'deadline' => $this->deadline];
+    }
+
     public function expired(int $now): bool
     {
         return ($this->state === 'completed' || $this->state === 'retryable') && $now >= $this->deadline;

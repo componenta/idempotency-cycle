@@ -77,6 +77,65 @@ final class CommitSafetyTest extends TestCase
         }
     }
 
+    public function testBackendTerminatedBeforeCommitLeavesNoClaim(): void
+    {
+        $request = Request::fromPayload('faults', 'terminated-before-commit', 'body');
+        $terminated = false;
+        [$store] = $this->interceptCommit(function (DriverInterface $real) use (&$terminated): bool {
+            $this->terminateBackend($this->backendPid($real));
+            $terminated = true;
+            return $real->commitTransaction();
+        });
+        $this->assertNoExecution($store, $request);
+        self::assertTrue($terminated, 'The fault injection must actually terminate the backend.');
+        $fresh = $this->fixture->store();
+        self::assertNull($fresh->inspect($request));
+        self::assertInstanceOf(Claim::class, $fresh->acquire($request, new Policy(60, 120)));
+    }
+
+    public function testBackendTerminatedAfterCommitDoesNotReleaseUnconfirmedClaim(): void
+    {
+        $request = Request::fromPayload('faults', 'terminated-after-commit', 'body');
+        $terminated = false;
+        [$store] = $this->interceptCommit(function (DriverInterface $real) use (&$terminated): bool {
+            $pid = $this->backendPid($real);
+            self::assertTrue($real->commitTransaction());
+            $this->terminateBackend($pid);
+            $terminated = true;
+            return true;
+        });
+        $this->assertNoExecution($store, $request);
+        self::assertTrue($terminated, 'The fault injection must actually terminate the backend.');
+        $fresh = $this->fixture->store();
+        self::assertInstanceOf(InProgress::class, $fresh->inspect($request));
+        self::assertInstanceOf(InProgress::class, $fresh->acquire($request, new Policy(60, 120)));
+    }
+
+    private function backendPid(DriverInterface $driver): int
+    {
+        $statement = $driver->query('SELECT pg_backend_pid()');
+        try {
+            $pid = (int) $statement->fetchColumn();
+            self::assertGreaterThan(0, $pid);
+            return $pid;
+        } finally {
+            $statement->close();
+        }
+    }
+
+    private function terminateBackend(int $pid): void
+    {
+        $statement = $this->fixture->driver()->query(
+            'SELECT CASE WHEN pg_terminate_backend(:pid, 5000) THEN 1 ELSE 0 END',
+            ['pid' => $pid],
+        );
+        try {
+            self::assertSame(1, (int) $statement->fetchColumn());
+        } finally {
+            $statement->close();
+        }
+    }
+
     public function testContendedClockLockFailsClosedAndConnectionRemainsUsableAfterRollback(): void
     {
         $request = Request::fromPayload('faults', 'lock-timeout', 'body');

@@ -8,7 +8,16 @@ use Componenta\Idempotency\Cycle\Tests\Fixture;
 require dirname(__DIR__) . '/vendor/autoload.php';
 
 $schema = $argv[1] ?? throw new \InvalidArgumentException('Missing schema.');
-$store = new PostgresStore(Fixture::database($schema), $schema);
+$database = Fixture::database($schema);
+$driver = $database->getDriver(\Cycle\Database\DatabaseInterface::WRITE);
+$statement = $driver->query('SELECT pg_backend_pid()');
+try {
+    echo (int) $statement->fetchColumn(), PHP_EOL;
+    fflush(STDOUT);
+} finally {
+    $statement->close();
+}
+$store = new PostgresStore($database, $schema, 20000);
 if (fgets(STDIN) !== "go\n") {
     throw new \RuntimeException('Missing acquisition barrier.');
 }

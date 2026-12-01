@@ -9,7 +9,7 @@ use Cycle\Database\DatabaseInterface;
 final class Schema
 {
     /** Install once in an existing, dedicated schema; never silently replace records. */
-    public static function install(DatabaseInterface $database, string $schema = 'public', int $timeoutMilliseconds = 5000): void
+    public static function install(#[\SensitiveParameter] DatabaseInterface $database, string $schema = 'public', int $timeoutMilliseconds = 5000): void
     {
         $connection = new Connection($database, $schema, $timeoutMilliseconds);
         $connection->transaction(static function () use ($connection): void {
