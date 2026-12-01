@@ -69,6 +69,41 @@ final class StorageGuardTest extends TestCase
         self::assertSame('reused', $inner->transaction(static fn (): string => 'reused'));
     }
 
+    public function testRecordRelationLockPreventsSchemaChangesAfterCatalogValidation(): void
+    {
+        $outer = new Connection($this->fixture->connection(), $this->fixture->schema, 5000);
+        $other = $this->fixture->connection()->getDriver(DatabaseInterface::WRITE);
+        $table = $this->fixture->table();
+        $outer->transaction(static function () use ($outer, $other, $table): void {
+            $outer->now();
+            self::assertTrue($other->beginTransaction());
+            try {
+                $other->execute("SET LOCAL lock_timeout = '100ms'");
+                try {
+                    // A SHARE ROW EXCLUSIVE lock is needed for operations such
+                    // as CREATE TRIGGER. An AccessShare lock alone is insufficient.
+                    $other->execute("LOCK TABLE ONLY $table IN SHARE ROW EXCLUSIVE MODE");
+                    self::fail('Concurrent schema change lock was granted after validation.');
+                } catch (\Cycle\Database\Exception\DBALException $error) {
+                    $previous = $error->getPrevious();
+                    self::assertInstanceOf(\PDOException::class, $previous);
+                    self::assertSame('55P03', $previous->errorInfo[0] ?? $previous->getCode());
+                }
+            } finally {
+                self::assertTrue($other->rollbackTransaction());
+            }
+        });
+        self::assertTrue($other->beginTransaction());
+        try {
+            // The very same lock must be obtainable once the guarded operation
+            // has committed; the timeout above must not be a permanent failure.
+            $other->execute("SET LOCAL lock_timeout = '1s'");
+            $other->execute("LOCK TABLE ONLY $table IN SHARE ROW EXCLUSIVE MODE");
+        } finally {
+            self::assertTrue($other->rollbackTransaction());
+        }
+    }
+
     public function testAllSafetySettingsAreEffectiveInsideTransaction(): void
     {
         $database = $this->fixture->connection();

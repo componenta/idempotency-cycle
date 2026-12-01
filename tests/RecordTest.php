@@ -95,6 +95,18 @@ final class RecordTest extends TestCase
         self::assertSame(['state' => 'active', 'deadline' => 100], $record->__debugInfo());
     }
 
+    public function testTerminalStateRejectsOwnershipEvenWithAResidualMatchingHash(): void
+    {
+        foreach (['completed', 'retryable'] as $state) {
+            // The database CHECK prevents such rows in a valid schema. Even
+            // when a malformed projection retains a hash, state still fences it.
+            $record = Record::fromRow(self::request(), array_replace(self::row($state), [
+                'token_hash' => hash('sha256', str_repeat('b', 64)),
+            ]));
+            self::assertFalse($record->owned(new Claim($record->attempt, str_repeat('b', 64))));
+        }
+    }
+
     /** @return iterable<string,array{string}> */
     public static function payloads(): iterable
     {

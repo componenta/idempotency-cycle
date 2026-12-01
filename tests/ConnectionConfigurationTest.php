@@ -59,6 +59,65 @@ final class ConnectionConfigurationTest extends TestCase
         $this->connection($driver);
     }
 
+    /** @return iterable<string,array{string,string}> */
+    public static function databaseDiagnostics(): iterable
+    {
+        yield 'Cycle without PDO' => ['cycle', 'PostgreSQL driver failure.'];
+        yield 'PDO errorInfo preferred over numeric code' => ['pdo', 'PostgreSQL driver failure (SQLSTATE 23514).'];
+        yield 'invalid SQLSTATE is not disclosed' => ['invalid', 'PostgreSQL driver failure.'];
+        yield 'nested database error' => ['nested', 'PostgreSQL driver failure (SQLSTATE 23514).'];
+    }
+
+    #[DataProvider('databaseDiagnostics')]
+    public function testInitializationDatabaseDiagnosticsAreSanitized(string $kind, string $expected): void
+    {
+        $secret = 'secret database value';
+        $pdo = new \PDOException($secret, 7);
+        $pdo->errorInfo = [$kind === 'invalid' ? $secret : '23514', 7, $secret];
+        $failure = match ($kind) {
+            'cycle' => new \Cycle\Database\Exception\StatementException(new \RuntimeException($secret), 'SQL ' . $secret),
+            'nested' => new \RuntimeException($secret, 0, new \Cycle\Database\Exception\StatementException($pdo, 'SQL ' . $secret)),
+            default => $pdo,
+        };
+        $database = $this->createMock(DatabaseInterface::class);
+        $database->expects(self::once())->method('getDriver')
+            ->with(DatabaseInterface::WRITE)->willThrowException($failure);
+        try {
+            new Connection($database, 'audit', 1000);
+            self::fail('Initialization failure did not propagate.');
+        } catch (StoreException $error) {
+            self::assertSame('Cannot initialize PostgreSQL idempotency connection.', $error->getMessage());
+            $safe = $error->getPrevious();
+            self::assertInstanceOf(StoreException::class, $safe);
+            self::assertSame($expected, $safe->getMessage());
+            self::assertNull($safe->getPrevious());
+            self::assertStringNotContainsString($secret, (string) $error);
+        }
+    }
+
+    public function testAllClosesCursorOnSuccessAndFetchFailure(): void
+    {
+        $driver = $this->createMock(DriverInterface::class);
+        $driver->method('getType')->willReturn('Postgres');
+        $driver->method('isReadonly')->willReturn(false);
+        $first = $this->createMock(StatementInterface::class);
+        $first->expects(self::once())->method('fetchAll')->willReturn([['value' => 'a'], ['value' => 'b']]);
+        $first->expects(self::once())->method('close');
+        $second = $this->createMock(StatementInterface::class);
+        $fault = new \RuntimeException('fetch failed');
+        $second->expects(self::once())->method('fetchAll')->willThrowException($fault);
+        $second->expects(self::once())->method('close');
+        $driver->expects(self::exactly(2))->method('query')->willReturnOnConsecutiveCalls($first, $second);
+        $connection = $this->connection($driver);
+        self::assertSame([['value' => 'a'], ['value' => 'b']], $connection->all('SELECT value'));
+        try {
+            $connection->all('SELECT value');
+            self::fail('Fetch failure was ignored.');
+        } catch (\RuntimeException $error) {
+            self::assertSame($fault, $error);
+        }
+    }
+
     /** @return array<string,int|string> */
     private static function healthyContext(): array
     {

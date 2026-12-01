@@ -84,6 +84,39 @@ final class PostgresStoreTest extends TestCase
         self::assertContains('idempotency_unresolved_identity', $indexes);
     }
 
+    public function testDefaultDiscoveryAndCleanupBatchSizeIsExactlyOneHundred(): void
+    {
+        // Seed valid rows efficiently. This exercises the real SQL default LIMIT
+        // and cursor rather than relying on an empty or single-record result.
+        $this->fixture->advance(86400);
+        $table = $this->fixture->table();
+        $clock = $this->fixture->table('idempotency_clock');
+        $this->fixture->driver()->execute("INSERT INTO $table
+            (scope, operation_key, fingerprint, attempt, token_hash, state, deadline, lease_seconds, retention_seconds, payload)
+            SELECT decode('61', 'hex'), convert_to(lpad(i::text, 3, '0'), 'UTF8'), repeat('a',64),
+                lpad(to_hex(i),32,'0'), repeat('b',64), 'unknown', observed, 60, 120, NULL
+            FROM generate_series(1,101) AS g(i), $clock");
+        $this->fixture->driver()->execute("INSERT INTO $table
+            (scope, operation_key, fingerprint, attempt, token_hash, state, deadline, lease_seconds, retention_seconds, payload)
+            SELECT decode('62', 'hex'), convert_to(lpad(i::text, 3, '0'), 'UTF8'), repeat('a',64),
+                lpad(to_hex(i+101),32,'0'), NULL, 'retryable', observed, 60, 120, NULL
+            FROM generate_series(1,101) AS g(i), $clock");
+        $store = $this->fixture->store();
+        $first = $store->findUnknown();
+        self::assertCount(100, $first);
+        self::assertSame('001', $first[0]->request->key);
+        self::assertSame('100', $first[99]->request->key);
+        $last = $store->findUnknown(after: $first[99]->request);
+        self::assertCount(1, $last);
+        self::assertSame('101', $last[0]->request->key);
+        self::assertSame([], $store->findUnknown(after: $last[0]->request));
+        self::assertSame(100, $store->pruneExpired());
+        self::assertSame(1, $store->pruneExpired());
+        self::assertSame(0, $store->pruneExpired());
+        self::assertEquals($first, $store->findUnknown());
+        self::assertEquals($last, $store->findUnknown(after: $first[99]->request));
+    }
+
     public function testAdministrativeLimitsAreRejectedWithoutTouchingRecords(): void
     {
         $store = new PostgresStore($this->fixture->connection(), $this->fixture->schema, maxBatchSize: 100);
