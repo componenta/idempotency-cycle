@@ -149,7 +149,10 @@ its cache configuration. Setting an appropriate server-side
 `idle_in_transaction_session_timeout` is recommended as a fallback for
 unreachable or abandoned sessions. The logical clock is locked on every
 operation, but its stored value is
-updated only when the observed second advances. Mutating SQL statements also
+updated only when the observed second advances. An owned renewal with an
+unchanged deadline and a repeated explicit Unknown transition do not rewrite
+the record; both still lock the clock and confirm the transaction commit.
+Mutating SQL statements also
 verify the expected incarnation/state/deadline and ownership hash as a defense-in-depth measure;
 unexpected changes fail closed. Direct writes to these tables remain unsupported.
 Replay bytes are read only for

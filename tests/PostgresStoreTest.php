@@ -355,6 +355,82 @@ final class PostgresStoreTest extends TestCase
         self::assertSame($before, $read());
     }
 
+    public function testUnchangedRenewalAndRepeatedUnknownDoNotRewriteRecord(): void
+    {
+        $this->fixture->advance(86400);
+        $store = $this->fixture->store();
+        $request = Request::fromPayload('scope', 'unchanged-transition', 'body');
+        $claim = $store->acquire($request, new Policy(60, 120));
+        self::assertInstanceOf(Claim::class, $claim);
+
+        $table = $this->fixture->table();
+        $read = function () use ($table): array {
+            $statement = $this->fixture->driver()->query(
+                "SELECT state, deadline, xmin::text AS version FROM $table",
+            );
+            try {
+                $row = $statement->fetch();
+                self::assertIsArray($row);
+                return $row;
+            } finally {
+                $statement->close();
+            }
+        };
+
+        $initial = $read();
+        self::assertSame('active', $initial['state']);
+        self::assertTrue($store->renew($claim));
+        self::assertSame($initial, $read(), 'Renewal within the same logical second must not rewrite the row.');
+
+        $this->fixture->advance(1);
+        self::assertTrue($store->renew($claim));
+        $renewed = $read();
+        self::assertSame('active', $renewed['state']);
+        self::assertSame((int) $initial['deadline'] + 1, (int) $renewed['deadline']);
+        self::assertNotSame($initial['version'], $renewed['version']);
+
+        self::assertTrue($store->markUnknown($claim));
+        $unknown = $read();
+        self::assertSame('unknown', $unknown['state']);
+        self::assertSame($renewed['deadline'], $unknown['deadline']);
+        self::assertNotSame($renewed['version'], $unknown['version']);
+        self::assertTrue($store->markUnknown($claim));
+        self::assertSame($unknown, $read(), 'Repeated uncertainty must not rewrite the row.');
+
+        $token = $claim->token();
+        $forged = new Claim($claim->attempt, ($token[0] === '0' ? '1' : '0') . substr($token, 1));
+        self::assertFalse($store->markUnknown($forged));
+        self::assertFalse($store->renew($claim));
+        self::assertSame($unknown, $read());
+        $status = $store->inspect($request);
+        self::assertInstanceOf(Unknown::class, $status);
+        self::assertSame($claim->attempt->id, $status->attempt->id);
+        self::assertTrue($store->complete($claim, 'verified'));
+        $result = $store->inspect($request);
+        self::assertInstanceOf(Completed::class, $result);
+        self::assertSame('verified', $result->payload);
+    }
+
+    public function testMarkUnknownMaterializesExpiredActiveRecord(): void
+    {
+        $this->fixture->advance(86400);
+        $store = $this->fixture->store();
+        $request = Request::fromPayload('scope', 'materialized-unknown', 'body');
+        $claim = $store->acquire($request, new Policy(1, 120));
+        self::assertInstanceOf(Claim::class, $claim);
+        $this->fixture->advance(1);
+        self::assertInstanceOf(Unknown::class, $store->inspect($request));
+        self::assertTrue($store->markUnknown($claim));
+        $statement = $this->fixture->driver()->query('SELECT state FROM ' . $this->fixture->table());
+        try {
+            self::assertSame('unknown', $statement->fetchColumn());
+        } finally {
+            $statement->close();
+        }
+        self::assertFalse($store->renew($claim));
+        self::assertTrue($store->complete($claim, 'late'));
+    }
+
     public function testUnloggedRecordsFailClosed(): void
     {
         $table = $this->fixture->table();

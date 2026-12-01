@@ -213,6 +213,11 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
 
     private function change(#[\SensitiveParameter] Record $record, string $state, int $deadline): void
     {
+        // Ownership was checked under the transaction's clock lock. An identical
+        // transition needs no new row version; keep the commit confirmation.
+        if ($record->state === $state && $record->deadline === $deadline) {
+            return;
+        }
         $changed = $this->connection->execute("UPDATE $this->table SET state = :state, deadline = :deadline
             WHERE scope = decode(:scope, 'hex') AND operation_key = decode(:key, 'hex')
             AND attempt = :old_attempt AND fingerprint = :old_fingerprint
