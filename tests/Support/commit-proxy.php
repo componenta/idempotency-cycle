@@ -2,10 +2,17 @@
 declare(strict_types=1);
 
 // Test-only, cleartext PostgreSQL protocol relay. Never point it at production.
-[$script, $host, $port, $mode] = $argv;
+if (count($argv) !== 5) {
+    throw new InvalidArgumentException('Expected host, port, mode and commit number.');
+}
+[$script, $host, $port, $mode, $commitNumber] = $argv;
 if (!in_array($mode, ['pass', 'before', 'after'], true)) {
     throw new InvalidArgumentException('Invalid fault mode.');
 }
+if ((int) $commitNumber < 1 || (string) (int) $commitNumber !== $commitNumber) {
+    throw new InvalidArgumentException('Invalid fault commit number.');
+}
+$commitNumber = (int) $commitNumber;
 $server = stream_socket_server('tcp://127.0.0.1:0', $errno, $error);
 if ($server === false) {
     throw new RuntimeException($error, $errno);
@@ -57,6 +64,7 @@ do {
     }
 } while ($protocol === 80877103 || $protocol === 80877104);
 
+$commits = 0;
 $suppress = false;
 $committed = false;
 $deadline = hrtime(true) + 30_000_000_000;
@@ -77,11 +85,12 @@ while (hrtime(true) < $deadline) {
         $length = $read($source, 4);
         $body = $read($source, unpack('Nlength', $length)['length'] - 4);
         if ($source === $front) {
-            if ($type === 'Q' && strtoupper(trim($body, " \t\n\r\0;")) === 'COMMIT') {
+            if ($type === 'Q' && strtoupper(trim($body, " \t\n\r\0;")) === 'COMMIT'
+                && ++$commits === $commitNumber) {
                 if ($mode === 'before') {
                     fclose($front);
                     fclose($back);
-                    echo "{\"boundary\":\"before\"}\n";
+                    echo json_encode(['boundary' => 'before', 'commit' => $commits], JSON_THROW_ON_ERROR), PHP_EOL;
                     exit(0);
                 }
                 $suppress = $mode === 'after';
@@ -100,7 +109,7 @@ while (hrtime(true) < $deadline) {
                 }
                 fclose($front);
                 fclose($back);
-                echo "{\"boundary\":\"after\"}\n";
+                echo json_encode(['boundary' => 'after', 'commit' => $commits], JSON_THROW_ON_ERROR), PHP_EOL;
                 exit(0);
             }
         }

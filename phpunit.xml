@@ -1,5 +1,13 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <phpunit bootstrap="vendor/autoload.php" cacheDirectory=".phpunit.cache" failOnWarning="true" failOnRisky="true">
-    <testsuites><testsuite name="PostgreSQL integration"><directory>tests</directory></testsuite></testsuites>
+    <testsuites>
+        <testsuite name="unit">
+            <file>tests/ConnectionFailureTest.php</file>
+        </testsuite>
+        <testsuite name="integration">
+            <directory>tests</directory>
+            <exclude>tests/ConnectionFailureTest.php</exclude>
+        </testsuite>
+    </testsuites>
     <source><include><directory>src</directory></include></source>
 </phpunit>

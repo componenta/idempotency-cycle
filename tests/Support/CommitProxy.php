@@ -12,10 +12,13 @@ final class CommitProxy
     private array $pipes = [];
     public readonly string $dsn;
 
-    public function __construct(string $mode)
+    public function __construct(string $mode, int $commitNumber = 1)
     {
         if (!in_array($mode, ['pass', 'before', 'after'], true)) {
             throw new \InvalidArgumentException('Invalid fault mode.');
+        }
+        if ($commitNumber < 1) {
+            throw new \InvalidArgumentException('Invalid fault commit number.');
         }
         $dsn = (string) getenv('IDEMPOTENCY_TEST_DSN');
         if (!str_starts_with($dsn, 'pgsql:')) {
@@ -51,7 +54,7 @@ final class CommitProxy
             throw new \RuntimeException('The relay requires a simple explicit TCP host and valid port in IDEMPOTENCY_TEST_DSN.');
         }
         $this->process = proc_open(
-            [PHP_BINARY, __DIR__ . '/commit-proxy.php', $host, $port, $mode],
+            [PHP_BINARY, __DIR__ . '/commit-proxy.php', $host, $port, $mode, (string) $commitNumber],
             [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
             $this->pipes,
         );

@@ -96,14 +96,17 @@ See the [normative contract](https://github.com/componenta/idempotency/blob/main
 
 ```sh
 composer install
+composer test:unit
 IDEMPOTENCY_TEST_DSN='pgsql:host=127.0.0.1;port=5432;dbname=idempotency_test' \
-IDEMPOTENCY_TEST_USER=idempotency_test IDEMPOTENCY_TEST_PASSWORD=test composer test
+IDEMPOTENCY_TEST_USER=idempotency_test IDEMPOTENCY_TEST_PASSWORD=test composer test:integration
 composer analyse
 ```
 
-Tests require a disposable PostgreSQL database and permission to create/drop
-randomly named schemas. Never point them at production. CI provisions a database
-and runs the integration suite; no in-memory substitutes are used.
+`composer test` runs both suites; `composer test:unit` does not connect to a
+database (the Composer dependencies, including the PDO extension, must still
+be installed). Integration tests require a disposable PostgreSQL database and permission to create/drop
+randomly named schemas. Never point them at production. CI provisions a database and runs both suites. The integration suite uses real
+PostgreSQL; the unit suite exercises injected driver failures.
 
 ## Storage safety requirements
 
@@ -119,7 +122,11 @@ adapter also rejects reuse of that driver object by any other store instance
 in the same PHP process. Do not share that driver with concurrent application
 code. In particular, do not clone a connected Cycle driver or create another
 driver wrapper sharing the same native PDO connection. Use a nonpersistent
-dedicated connection; setting an appropriate server-side
+dedicated connection with `PDO::ATTR_ERRMODE = PDO::ERRMODE_EXCEPTION`. For
+large binary results or memory-sensitive workers, configure Cycle
+`queryCache: false` to avoid retaining payload parameters in cached PDO
+statements. The adapter does not mutate or clone the supplied driver to change
+its cache configuration. Setting an appropriate server-side
 `idle_in_transaction_session_timeout` is recommended as a fallback for
 unreachable or abandoned sessions. The logical clock is locked on every
 operation, but its stored value is
@@ -137,7 +144,10 @@ terminate the actual PostgreSQL backend before or after a commit, and separately
 simulate a driver losing an acknowledgement. A separate TCP relay drops COMMIT before forwarding it or suppresses the response
 after the server reports COMMIT and idle ReadyForQuery. Independent connections
 verify the durable outcome. A pass-through test exercises the same relay without
-faults. The relay is test-only and uses cleartext on loopback; configure a simple
+faults. The relay can target the second COMMIT to test the full Executor after
+the callback ran. The suite also checks callback exceptions, invalid result
+types, oversized results, reconciliation and replay without invoking the callback
+again. The relay is test-only and uses cleartext on loopback; configure a simple
 explicit TCP test DSN and never use this fixture with production data. The test role must be able to inspect and terminate its own
 sessions in the isolated test database. Store/record debug output omits
 credentials and results; sensitive callback arguments are redacted in PHP traces.
