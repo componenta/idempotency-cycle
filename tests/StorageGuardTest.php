@@ -186,6 +186,80 @@ final class StorageGuardTest extends TestCase
         self::assertSame($before, $readSettings());
     }
 
+    public function testDedicatedNonSuperuserRoleCanUseEveryStorageCapability(): void
+    {
+        $admin = $this->fixture->driver();
+        $check = $admin->query("SELECT CASE WHEN rolsuper THEN 1 ELSE 0 END
+            FROM pg_catalog.pg_roles WHERE rolname = current_user");
+        try {
+            $canCreateRole = (int) $check->fetchColumn() === 1;
+        } finally {
+            $check->close();
+        }
+        // The isolated CI service is a superuser. Preserve support for a
+        // locally supplied disposable database without cluster-wide role DDL.
+        if (!$canCreateRole) {
+            if (getenv('GITHUB_ACTIONS') === 'true') {
+                self::fail('CI must exercise the restricted-role integration case.');
+            }
+            self::markTestSkipped('This role-creation fixture needs an isolated PostgreSQL superuser.');
+        }
+
+        $role = '"' . $this->fixture->schema . '_worker"';
+        $schema = '"' . $this->fixture->schema . '"';
+        $records = $this->fixture->table();
+        $clock = $this->fixture->table('idempotency_clock');
+        $database = $this->fixture->connection();
+        $driver = $database->getDriver(DatabaseInterface::WRITE);
+        $admin->execute("CREATE ROLE $role NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE");
+        try {
+            $admin->execute("GRANT USAGE ON SCHEMA $schema TO $role");
+            $admin->execute("GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE $records, $clock TO $role");
+            $driver->execute("SET ROLE $role");
+            try {
+                $check = $driver->query("SELECT CASE WHEN rolsuper OR rolbypassrls THEN 1 ELSE 0 END
+                    FROM pg_catalog.pg_roles WHERE rolname = current_user");
+                try {
+                    self::assertSame(0, (int) $check->fetchColumn());
+                } finally {
+                    $check->close();
+                }
+                $this->fixture->advance(86400);
+                $store = new PostgresStore($database, $this->fixture->schema);
+                $request = Request::fromPayload('restricted', 'operation', 'input');
+                $policy = new Policy(60, 120);
+                $claim = $store->acquire($request, $policy);
+                self::assertInstanceOf(Claim::class, $claim);
+                self::assertInstanceOf(InProgress::class, $store->inspect($request));
+                self::assertTrue($store->renew($claim));
+                self::assertTrue($store->markUnknown($claim));
+                self::assertEquals([$claim->attempt], $store->findUnknown());
+                self::assertTrue($store->resolveRetryable($claim->attempt));
+
+                $replacement = $store->acquire($request, $policy);
+                self::assertInstanceOf(Claim::class, $replacement);
+                self::assertFalse($store->complete($claim, 'stale owner'));
+                self::assertTrue($store->abandon($replacement));
+                $third = $store->acquire($request, $policy);
+                self::assertInstanceOf(Claim::class, $third);
+                self::assertTrue($store->markUnknown($third));
+                self::assertTrue($store->resolveCompleted($third->attempt, "\0\xff"));
+                $result = $store->acquire($request, $policy);
+                self::assertInstanceOf(Completed::class, $result);
+                self::assertSame("\0\xff", $result->payload);
+                $this->fixture->advance(120);
+                self::assertSame(1, $store->pruneExpired());
+                self::assertNull($store->inspect($request));
+            } finally {
+                $driver->execute('RESET ROLE');
+            }
+        } finally {
+            $admin->execute("REVOKE ALL ON TABLE $records, $clock FROM $role");
+            $admin->execute("REVOKE ALL ON SCHEMA $schema FROM $role");
+            $admin->execute("DROP ROLE $role");
+        }
+    }
+
     public function testRecordReadsOnlyTransferResultBytesAndOwnershipWhenRequired(): void
     {
         $this->fixture->advance(86400);

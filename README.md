@@ -185,7 +185,12 @@ record causes an error instead of being mistaken for absence. Do not install
 policies on these tables. The adapter requires exclusive ownership of the
 schema and does not defend against arbitrary privileged modifications. Use an exclusively
 owned schema, a trusted driver and a direct or session-affine PostgreSQL
-connection. A transaction-pooling proxy is not supported by the same-backend
+connection. Install the schema with a migration role. A separate runtime role
+needs USAGE on that schema and SELECT, INSERT, UPDATE, DELETE on the two
+idempotency tables; it does not need SUPERUSER, BYPASSRLS or DDL rights.
+The CI suite verifies transitions, recovery, replay and cleanup with these grants.
+The test uses a temporary non-login role in the isolated CI database; local
+integration runs using a non-superuser test account skip only that fixture. A transaction-pooling proxy is not supported by the same-backend
 commit check. Discard a write driver after an unconfirmed transaction; the
 adapter also rejects reuse of that driver object by any other store instance
 in the same PHP process. Do not share that driver with concurrent application
