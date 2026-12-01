@@ -96,7 +96,7 @@ final class CommitConfirmationTest extends TestCase
             },
         );
         $database = $this->createMock(DatabaseInterface::class);
-        $database->method('getDriver')->with(DatabaseInterface::WRITE)->willReturn($driver);
+        $database->expects(self::atLeastOnce())->method('getDriver')->with(DatabaseInterface::WRITE)->willReturn($driver);
         $connection = new Connection($database, 'audit', 1000);
         $operation = static function () use (&$operations): string {
             ++$operations;

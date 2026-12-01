@@ -194,7 +194,7 @@ final class ConnectionFailureTest extends TestCase
     private function database(DriverInterface $driver): DatabaseInterface
     {
         $database = $this->createMock(DatabaseInterface::class);
-        $database->method('getDriver')->with(DatabaseInterface::WRITE)->willReturn($driver);
+        $database->expects(self::atLeastOnce())->method('getDriver')->with(DatabaseInterface::WRITE)->willReturn($driver);
         return $database;
     }
 }

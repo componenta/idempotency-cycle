@@ -46,8 +46,8 @@ final class Connection
      */
     public function transaction(#[\SensitiveParameter] callable $operation): mixed
     {
-        $unusable = self::$unusableDrivers ??= new \WeakMap();
-        $active = self::$activeDrivers ??= new \WeakMap();
+        $unusable = self::$unusableDrivers ??= self::newDriverMap();
+        $active = self::$activeDrivers ??= self::newDriverMap();
         if (isset($unusable[$this->driver])) {
             throw new StoreException('Discard this physical write driver after an unconfirmed transaction outcome.');
         }
@@ -160,6 +160,14 @@ final class Connection
             return $failure;
         }
         return new StoreException('PostgreSQL driver failure' . ($sqlState === null ? '.' : ' (SQLSTATE ' . $sqlState . ').'));
+    }
+
+    /** @return \WeakMap<DriverInterface, true> */
+    private static function newDriverMap(): \WeakMap
+    {
+        /** @var \WeakMap<DriverInterface, true> $map */
+        $map = new \WeakMap();
+        return $map;
     }
 
     /** Read mutable driver state again after every transaction boundary.

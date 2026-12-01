@@ -222,7 +222,7 @@ final class StorageGuardTest extends TestCase
             return $real->execute($sql, $parameters);
         });
         $database = $this->createMock(DatabaseInterface::class);
-        $database->method('getDriver')->with(DatabaseInterface::WRITE)->willReturn($driver);
+        $database->expects(self::atLeastOnce())->method('getDriver')->with(DatabaseInterface::WRITE)->willReturn($driver);
         return new PostgresStore($database, $this->fixture->schema);
     }
 }

@@ -291,7 +291,7 @@ final class CommitSafetyTest extends TestCase
         $driver->expects($expectCommit ? self::once() : self::never())->method('commitTransaction')
             ->willReturnCallback(static fn (): bool => $commit($real));
         $database = $this->createMock(DatabaseInterface::class);
-        $database->method('getDriver')->with(DatabaseInterface::WRITE)->willReturn($driver);
+        $database->expects(self::atLeastOnce())->method('getDriver')->with(DatabaseInterface::WRITE)->willReturn($driver);
         return [new PostgresStore($database, $this->fixture->schema, maxPayloadBytes: $maxPayloadBytes), $database, $real];
     }
 
