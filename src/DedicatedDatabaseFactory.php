@@ -21,6 +21,10 @@ final class DedicatedDatabaseFactory
             throw new \InvalidArgumentException('A nonempty PostgreSQL PDO DSN is required.');
         }
 
+        if ($user === '' || $password === '') {
+            throw new \InvalidArgumentException('Use null instead of empty database credentials.');
+        }
+
         $connection = new DsnConnectionConfig(
             dsn: $dsn,
             user: $user,

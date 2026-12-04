@@ -64,6 +64,22 @@ final class ConnectionConfigurationTest extends TestCase
         DedicatedDatabaseFactory::create($dsn);
     }
 
+    /** @return iterable<string,array{?string,?string}> */
+    public static function emptyCredentials(): iterable
+    {
+        yield 'empty user' => ['', null];
+        yield 'empty password' => [null, ''];
+        yield 'both empty' => ['', ''];
+    }
+
+    #[DataProvider('emptyCredentials')]
+    public function testDedicatedFactoryRejectsEmptyCredentials(?string $user, ?string $password): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('Use null instead of empty database credentials.');
+        DedicatedDatabaseFactory::create('pgsql:host=127.0.0.1;dbname=unused', $user, $password);
+    }
+
     /** @return iterable<string,array{int,bool}> */
     public static function timeoutBounds(): iterable
     {

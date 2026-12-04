@@ -42,7 +42,8 @@ $database = DedicatedDatabaseFactory::create($dsn, $user, $password);
 $store = new PostgresStore($database, 'idempotency');
 ```
 
-Create a separate database/driver for each independent worker and use a separate
+Pass `null` instead of an empty username or password to use the DSN or
+libpq defaults. Create a separate database/driver for each independent worker and use a separate
 migration role for `Schema::install`. Do not reuse the factory-created database
 for concurrent application transactions. The factory disables BEGIN reconnect;
 Cycle 2.24 can still reconnect a failed query outside a transaction, including
