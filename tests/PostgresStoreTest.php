@@ -4,7 +4,7 @@ declare(strict_types=1);
 namespace Componenta\Idempotency\Cycle\Tests;
 
 use Componenta\Idempotency\{Attempt, Claim, Completed, Conflict, Executor, InProgress, Policy, Request, Retryable, StoreException, Unknown};
-use Componenta\Idempotency\Cycle\{PostgresStore, Schema};
+use Componenta\Idempotency\Cycle\{DedicatedDatabaseFactory, PostgresStore, Schema};
 use Componenta\Idempotency\Cycle\Tests\Support\Process;
 use Cycle\Database\DatabaseInterface;
 use PHPUnit\Framework\TestCase;
@@ -23,6 +23,46 @@ final class PostgresStoreTest extends TestCase
     protected function tearDown(): void
     {
         $this->fixture->close();
+    }
+
+    public function testDedicatedFactorySupportsAllStoreCapabilitiesOnIndependentConnections(): void
+    {
+        $dsn = (string) getenv('IDEMPOTENCY_TEST_DSN');
+        $user = (string) (getenv('IDEMPOTENCY_TEST_USER') ?: 'idempotency_test');
+        $password = getenv('IDEMPOTENCY_TEST_PASSWORD');
+        $first = DedicatedDatabaseFactory::create($dsn, $user, $password === false ? null : $password);
+        $second = DedicatedDatabaseFactory::create($dsn, $user, $password === false ? null : $password);
+        $firstDriver = $first->getDriver(DatabaseInterface::WRITE);
+        $secondDriver = $second->getDriver(DatabaseInterface::WRITE);
+        try {
+            $this->fixture->advance(86400);
+            $store = new PostgresStore($first, $this->fixture->schema);
+            $fresh = new PostgresStore($second, $this->fixture->schema);
+            $request = Request::fromPayload("scope\0", "key\xff", 'body');
+            $claim = $store->acquire($request, new Policy(60, 120));
+            self::assertInstanceOf(Claim::class, $claim);
+            self::assertInstanceOf(InProgress::class, $fresh->inspect($request));
+            self::assertTrue($store->markUnknown($claim));
+            self::assertEquals([$claim->attempt], $fresh->findUnknown());
+            self::assertTrue($fresh->resolveCompleted($claim->attempt, "\0\xff"));
+            $result = $store->acquire($request, new Policy(1, 1));
+            self::assertInstanceOf(Completed::class, $result);
+            self::assertSame("\0\xff", $result->payload);
+            $this->fixture->advance(120);
+            self::assertSame(1, $store->pruneExpired());
+            self::assertNull($fresh->inspect($request));
+            $one = $firstDriver->query('SELECT pg_backend_pid()');
+            $two = $secondDriver->query('SELECT pg_backend_pid()');
+            try {
+                self::assertNotSame((int) $one->fetchColumn(), (int) $two->fetchColumn());
+            } finally {
+                $one->close();
+                $two->close();
+            }
+        } finally {
+            $firstDriver->disconnect();
+            $secondDriver->disconnect();
+        }
     }
 
     public function testMaximumRepresentableDeadlineRemainsUsableAndExpiresExactly(): void

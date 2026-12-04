@@ -3,7 +3,11 @@ declare(strict_types=1);
 
 namespace Componenta\Idempotency\Cycle\Tests;
 
+use Componenta\Idempotency\Cycle\DedicatedDatabaseFactory;
 use Componenta\Idempotency\Cycle\Internal\{Connection, TransactionFailure};
+use Cycle\Database\Config\Postgres\DsnConnectionConfig;
+use Cycle\Database\Config\PostgresDriverConfig;
+use Cycle\Database\Driver\Postgres\PostgresDriver;
 use Componenta\Idempotency\StoreException;
 use Cycle\Database\DatabaseInterface;
 use Cycle\Database\Driver\DriverInterface;
@@ -13,6 +17,53 @@ use PHPUnit\Framework\TestCase;
 
 final class ConnectionConfigurationTest extends TestCase
 {
+    public function testDedicatedFactoryCreatesIndependentLazyDriversWithSafeDefaults(): void
+    {
+        $dsn = 'pgsql:host=127.0.0.1;port=1;dbname=unused';
+        $first = DedicatedDatabaseFactory::create($dsn, 'unused', 'unused');
+        $second = DedicatedDatabaseFactory::create($dsn);
+        $driver = $first->getDriver(DatabaseInterface::WRITE);
+        self::assertInstanceOf(PostgresDriver::class, $driver);
+        self::assertNotSame($driver, $second->getDriver(DatabaseInterface::WRITE));
+        self::assertSame($driver, $first->getDriver(DatabaseInterface::READ));
+        self::assertFalse($driver->isConnected());
+        self::assertFalse($driver->isReadonly());
+        self::assertSame(['pg_catalog'], $driver->getSearchSchemas());
+        // Inspect Cycle's debug metadata in the test only; production never
+        // depends on this structure to extract or modify driver settings.
+        $config = $driver->__debugInfo()['options'];
+        self::assertInstanceOf(PostgresDriverConfig::class, $config);
+        self::assertFalse($config->reconnect);
+        self::assertFalse($config->queryCache);
+        self::assertFalse($config->options['logInterpolatedQueries']);
+        self::assertFalse($config->options['logQueryParameters']);
+        self::assertInstanceOf(DsnConnectionConfig::class, $config->connection);
+        self::assertSame($dsn, $config->connection->getDsn());
+        self::assertSame('unused', $config->connection->getUsername());
+        self::assertSame('unused', $config->connection->getPassword());
+        $options = $config->connection->getOptions();
+        self::assertSame(\PDO::ERRMODE_EXCEPTION, $options[\PDO::ATTR_ERRMODE]);
+        self::assertFalse($options[\PDO::ATTR_EMULATE_PREPARES]);
+        self::assertFalse($options[\PDO::ATTR_PERSISTENT]);
+    }
+
+    /** @return iterable<string,array{string}> */
+    public static function invalidDsns(): iterable
+    {
+        yield 'empty' => [''];
+        yield 'missing prefix' => ['host=localhost'];
+        yield 'other driver' => ['sqlite::memory:'];
+        yield 'empty PostgreSQL DSN' => ['pgsql:'];
+    }
+
+    #[DataProvider('invalidDsns')]
+    public function testDedicatedFactoryRejectsInvalidDsnWithoutDisclosingIt(string $dsn): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('A nonempty PostgreSQL PDO DSN is required.');
+        DedicatedDatabaseFactory::create($dsn);
+    }
+
     /** @return iterable<string,array{int,bool}> */
     public static function timeoutBounds(): iterable
     {

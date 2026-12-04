@@ -29,6 +29,27 @@ $request = Request::fromPayload('tenant:42:orders', 'operation-123', '{"sku":"A4
 $result = $executor->execute($request, static fn (): string => 'saved result');
 ```
 
+For a new deployment, the optional `DedicatedDatabaseFactory` creates a fresh,
+nonpersistent, lazily connected Cycle database without query caching, SQL
+parameter logging or a read replica. It uses exception-mode PDO and native
+prepares. The existing constructor accepting a configured database remains valid.
+
+```php
+use Componenta\Idempotency\Cycle\{DedicatedDatabaseFactory, PostgresStore};
+
+// Use trusted deployment configuration, never request input.
+$database = DedicatedDatabaseFactory::create($dsn, $user, $password);
+$store = new PostgresStore($database, 'idempotency');
+```
+
+Create a separate database/driver for each independent worker and use a separate
+migration role for `Schema::install`. Do not reuse the factory-created database
+for concurrent application transactions. The factory disables BEGIN reconnect;
+Cycle 2.24 can still reconnect a failed query outside a transaction, including
+commit confirmation. The same-backend check rejects that confirmation rather
+than returning an unverified claim. The factory does not guarantee server
+settings, failover durability, network deadlines or safe third-party logging.
+
 Installation is explicit, transactional and fails if the tables already exist.
 The schema must exist and its name must be lowercase ASCII, 1–63 bytes, starting
 with a letter or underscore. The default schema is public; use a dedicated schema
@@ -86,7 +107,11 @@ The search path, row-security and timeout settings share one transaction-local
 setup round trip; they are restored on commit and rollback.
 Timeouts are installed before assigning the transaction ID. The default timeout
 is 5000 ms; it does not cover transaction startup, the post-commit confirmation
-query or end-to-end network time. Configure driver-level timeouts as appropriate. Durable
+query or end-to-end network time. Configure a finite baseline PostgreSQL `statement_timeout` for the dedicated
+runtime role or connection startup so it also applies before the transaction
+local settings and after commit; the adapter preserves the caller's session
+settings. `connect_timeout` and suitable TCP keepalive settings are additional
+operational controls, not end-to-end response deadlines. Durable
 PostgreSQL configuration (including fsync), backups, failover guarantees and
 exclusive table ownership remain operator responsibilities. Never write directly
 to the adapter tables or reset the clock row. Restrict recovery and cleanup
