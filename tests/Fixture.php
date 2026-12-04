@@ -3,7 +3,7 @@ declare(strict_types=1);
 
 namespace Componenta\Idempotency\Cycle\Tests;
 
-use Componenta\Idempotency\Cycle\{PostgresStore, Schema};
+use Componenta\Idempotency\Cycle\{DedicatedDatabaseFactory, PostgresStore, Schema};
 use Cycle\Database\Config\Postgres\DsnConnectionConfig;
 use Cycle\Database\Config\PostgresDriverConfig;
 use Cycle\Database\Database;
@@ -53,6 +53,15 @@ final class Fixture
     public function connection(?string $dsn = null): DatabaseInterface
     {
         return $this->databases[] = self::database($this->schema, $dsn);
+    }
+
+    public function dedicatedConnection(?string $dsn = null): DatabaseInterface
+    {
+        $dsn ??= getenv('IDEMPOTENCY_TEST_DSN') ?: throw new \RuntimeException('Set IDEMPOTENCY_TEST_DSN.');
+        $password = getenv('IDEMPOTENCY_TEST_PASSWORD');
+        return $this->databases[] = DedicatedDatabaseFactory::create($dsn,
+            (string) (getenv('IDEMPOTENCY_TEST_USER') ?: 'idempotency_test'),
+            $password === false ? null : $password);
     }
 
     public function store(int $maxPayloadBytes = 16777216): PostgresStore

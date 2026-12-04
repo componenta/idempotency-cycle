@@ -16,6 +16,8 @@ final class WireCommitTest extends TestCase
     protected function setUp(): void
     {
         $this->fixture = new Fixture();
+        // Keep the intended COMMIT fault independent of a wall-clock boundary.
+        $this->fixture->advance(86400);
     }
 
     protected function tearDown(): void
@@ -23,11 +25,19 @@ final class WireCommitTest extends TestCase
         $this->fixture->close();
     }
 
-    public function testUnfaultedRelaySupportsAcquisitionCompletionAndReplay(): void
+    public static function profiles(): iterable
+    {
+        yield 'borrowed' => [false];
+        yield 'dedicated' => [true];
+    }
+
+    #[DataProvider('profiles')]
+    public function testUnfaultedRelaySupportsAcquisitionCompletionAndReplay(bool $dedicated): void
     {
         $proxy = new CommitProxy('pass');
         try {
-            $store = new PostgresStore($this->fixture->connection($proxy->dsn), $this->fixture->schema);
+            $store = new PostgresStore($dedicated ? $this->fixture->dedicatedConnection($proxy->dsn)
+                : $this->fixture->connection($proxy->dsn), $this->fixture->schema);
             $request = Request::fromPayload('wire', 'control', 'body');
             $claim = $store->acquire($request, new Policy(60, 120));
             self::assertInstanceOf(Claim::class, $claim);
@@ -42,15 +52,21 @@ final class WireCommitTest extends TestCase
 
     public static function boundaries(): array
     {
-        return [['before'], ['after']];
+        return [
+            'borrowed before' => ['before', false],
+            'borrowed after' => ['after', false],
+            'dedicated before' => ['before', true],
+            'dedicated after' => ['after', true],
+        ];
     }
 
     #[DataProvider('boundaries')]
-    public function testLostClaimCommitNeverInvokesTheOperation(string $boundary): void
+    public function testLostClaimCommitNeverInvokesTheOperation(string $boundary, bool $dedicated): void
     {
         $proxy = new CommitProxy($boundary);
         try {
-            $store = new PostgresStore($this->fixture->connection($proxy->dsn), $this->fixture->schema);
+            $store = new PostgresStore($dedicated ? $this->fixture->dedicatedConnection($proxy->dsn)
+                : $this->fixture->connection($proxy->dsn), $this->fixture->schema);
             $request = Request::fromPayload('wire', 'acquire-' . $boundary, 'body');
             $policy = new Policy(60, 120);
             $calls = 0;
@@ -79,7 +95,7 @@ final class WireCommitTest extends TestCase
     }
 
     #[DataProvider('boundaries')]
-    public function testLostSettlementCommitPreservesTheAuthoritativeOutcome(string $boundary): void
+    public function testLostSettlementCommitPreservesTheAuthoritativeOutcome(string $boundary, bool $dedicated): void
     {
         $request = Request::fromPayload('wire', 'complete-' . $boundary, 'body');
         $policy = new Policy(60, 120);
@@ -88,7 +104,8 @@ final class WireCommitTest extends TestCase
         self::assertInstanceOf(Claim::class, $claim);
         $proxy = new CommitProxy($boundary);
         try {
-            $store = new PostgresStore($this->fixture->connection($proxy->dsn), $this->fixture->schema);
+            $store = new PostgresStore($dedicated ? $this->fixture->dedicatedConnection($proxy->dsn)
+                : $this->fixture->connection($proxy->dsn), $this->fixture->schema);
             try {
                 $store->complete($claim, "\0verified");
                 self::fail('A faulted settlement was acknowledged.');
@@ -113,11 +130,12 @@ final class WireCommitTest extends TestCase
     }
 
     #[DataProvider('boundaries')]
-    public function testExecutorNeverRepeatsCallbackAfterLostCompletionCommit(string $boundary): void
+    public function testExecutorNeverRepeatsCallbackAfterLostCompletionCommit(string $boundary, bool $dedicated): void
     {
         $proxy = new CommitProxy($boundary, 2);
         try {
-            $store = new PostgresStore($this->fixture->connection($proxy->dsn), $this->fixture->schema);
+            $store = new PostgresStore($dedicated ? $this->fixture->dedicatedConnection($proxy->dsn)
+                : $this->fixture->connection($proxy->dsn), $this->fixture->schema);
             $request = Request::fromPayload('wire', 'executor-complete-' . $boundary, 'body');
             $policy = new Policy(60, 120);
             $payload = "\0verified\xff";

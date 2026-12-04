@@ -316,8 +316,10 @@ finite session `statement_timeout` after commit, delays the actual confirmation
 SQL and verifies that PostgreSQL cancellation quarantines the driver without
 releasing the durable claim. A separate TCP relay drops COMMIT before forwarding it or suppresses the response
 after the server reports COMMIT and idle ReadyForQuery. Independent connections
-verify the durable outcome. A pass-through test exercises the same relay without
-faults. The relay can target the second COMMIT to test the full Executor after
+verify the durable outcome. The same pass-through and fault cases exercise both borrowed and dedicated
+connections, including native binary settlement. A separate real backend-loss
+test ensures that the dedicated driver does not reconnect an outside-transaction
+query. The relay can target the second COMMIT to test the full Executor after
 the callback ran. The suite also checks callback exceptions, invalid result
 types, oversized results, reconciliation and replay without invoking the callback
 again. The relay is test-only and uses cleartext on loopback; configure a simple

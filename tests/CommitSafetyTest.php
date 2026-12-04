@@ -232,6 +232,7 @@ final class CommitSafetyTest extends TestCase
 
     public function testUnconfirmedRollbackDisconnectsAndPreservesTheOriginalFailure(): void
     {
+        $this->fixture->advance(86400);
         $request = Request::fromPayload('faults', 'open-rollback', 'body');
         $fresh = $this->fixture->store();
         $claim = $fresh->acquire($request, new Policy(60, 120));
@@ -267,6 +268,23 @@ final class CommitSafetyTest extends TestCase
         $this->expectException(StoreException::class);
         $this->expectExceptionMessage('Discard this physical write driver');
         (new PostgresStore($database, $this->fixture->schema))->inspect($request);
+    }
+
+    public function testDedicatedDriverDoesNotReconnectAnOutsideTransactionQuery(): void
+    {
+        $driver = $this->fixture->dedicatedConnection()->getDriver(DatabaseInterface::WRITE);
+        $pid = $this->backendPid($driver);
+        $this->terminateBackend($pid);
+        try {
+            $statement = $driver->query('SELECT pg_backend_pid()');
+            try {
+                self::fail('Dedicated driver silently reconnected after backend loss.');
+            } finally {
+                $statement->close();
+            }
+        } catch (\Cycle\Database\Exception\DBALException) {
+            self::assertSame(0, $driver->getTransactionLevel());
+        }
     }
 
     private function backendPid(DriverInterface $driver): int
