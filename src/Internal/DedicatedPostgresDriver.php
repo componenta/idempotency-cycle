@@ -41,6 +41,7 @@ final class DedicatedPostgresDriver extends PostgresDriver
     /**
      * @param non-empty-string $query
      * @param iterable<array-key,mixed> $parameters
+     * @return StatementInterface&\Traversable<array-key,mixed>
      */
     protected function statement(string $query, #[\SensitiveParameter] iterable $parameters = [], bool $retry = true): StatementInterface
     {
