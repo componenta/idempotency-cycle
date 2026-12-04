@@ -4,7 +4,7 @@ declare(strict_types=1);
 namespace Componenta\Idempotency\Cycle\Tests;
 
 use Componenta\Idempotency\{Attempt, Claim, Completed, Conflict, Executor, InProgress, Policy, Request, StoreException};
-use Componenta\Idempotency\Cycle\{ConcurrencyMode, PostgresStore};
+use Componenta\Idempotency\Cycle\{ConcurrencyMode, PostgresStore, Schema};
 use Componenta\Idempotency\Cycle\Internal\{Connection, TransactionFailure};
 use Cycle\Database\Database;
 use Cycle\Database\DatabaseInterface;
@@ -231,6 +231,90 @@ final class StorageGuardTest extends TestCase
         self::assertSame(0, $calls);
         self::assertFalse($real->isConnected());
         self::assertNull($this->fixture->store()->inspect($request));
+    }
+
+    public function testDiscoveryIndexMigrationWaitsForOperationsAndRequiresBothRelationLocks(): void
+    {
+        $this->fixture->advance(86400);
+        $schema = $this->fixture->schema;
+        $clock = $this->fixture->table('idempotency_clock');
+        $records = $this->fixture->table();
+        $admin = $this->fixture->driver();
+        $admin->execute('DROP INDEX "' . $schema . '"."idempotency_unknown_identity"');
+        $admin->execute('DROP INDEX "' . $schema . '"."idempotency_active_deadline"');
+        $request = Request::fromPayload('migration', 'retained', 'body');
+        $store = $this->fixture->store();
+        $claim = $store->acquire($request, new Policy(60, 120));
+        self::assertInstanceOf(Claim::class, $claim);
+
+        $readIndexes = static function () use ($admin, $schema): int {
+            $statement = $admin->query("SELECT count(*) FROM pg_catalog.pg_indexes
+                WHERE schemaname = :schema AND indexname IN ('idempotency_unknown_identity', 'idempotency_active_deadline')",
+                ['schema' => $schema]);
+            try {
+                return (int) $statement->fetchColumn();
+            } finally {
+                $statement->close();
+            }
+        };
+        $outer = new Connection($this->fixture->connection(), $schema, 5000);
+        $migration = $this->fixture->connection();
+        $outer->keyTransaction($request, static function () use ($migration, $schema, $readIndexes): void {
+            try {
+                Schema::upgradeDiscoveryIndexes($migration, $schema, 100);
+                self::fail('Migration bypassed the active transaction locks.');
+            } catch (StoreException $error) {
+                self::assertMatchesRegularExpression('/SQLSTATE (55P03|57014)/', $error->getMessage());
+            }
+            self::assertSame(0, $readIndexes());
+        });
+        // Verify the exact relation lock mode at the first DDL command. A
+        // later CREATE INDEX lock is insufficient to guard the validation.
+        $real = $migration->getDriver(DatabaseInterface::WRITE);
+        $driver = $this->createStub(DriverInterface::class);
+        $driver->method('getType')->willReturn('Postgres');
+        $driver->method('isReadonly')->willReturn(false);
+        $driver->method('getTransactionLevel')->willReturnCallback($real->getTransactionLevel(...));
+        $driver->method('beginTransaction')->willReturnCallback($real->beginTransaction(...));
+        $driver->method('rollbackTransaction')->willReturnCallback($real->rollbackTransaction(...));
+        $driver->method('commitTransaction')->willReturnCallback($real->commitTransaction(...));
+        $driver->method('query')->willReturnCallback($real->query(...));
+        $checked = 0;
+        $driver->method('execute')->willReturnCallback(static function (string $sql, array $parameters = []) use ($real, $clock, $records, &$checked): int {
+            if (str_starts_with($sql, 'CREATE INDEX')) {
+                $statement = $real->query("SELECT count(*) FROM pg_catalog.pg_locks
+                    WHERE pid = pg_catalog.pg_backend_pid() AND granted AND mode = 'ShareRowExclusiveLock'
+                    AND relation IN (CAST(:clock AS regclass), CAST(:records AS regclass))",
+                    ['clock' => $clock, 'records' => $records]);
+                try {
+                    self::assertSame(2, (int) $statement->fetchColumn());
+                } finally {
+                    $statement->close();
+                }
+                ++$checked;
+            }
+            return $real->execute($sql, $parameters);
+        });
+        $database = $this->createMock(DatabaseInterface::class);
+        $database->method('getDriver')->with(DatabaseInterface::WRITE)->willReturn($driver);
+
+        // A corrupt schema must be rejected before either CREATE INDEX.
+        $admin->execute("ALTER TABLE $records ENABLE ROW LEVEL SECURITY");
+        try {
+            Schema::upgradeDiscoveryIndexes($database, $schema);
+            self::fail('Migration accepted an unsupported schema.');
+        } catch (StoreException $error) {
+            self::assertStringContainsString('permanent', $error->getMessage());
+        } finally {
+            $admin->execute("ALTER TABLE $records DISABLE ROW LEVEL SECURITY");
+        }
+        self::assertSame(0, $checked);
+        self::assertSame(0, $readIndexes());
+        Schema::upgradeDiscoveryIndexes($database, $schema);
+        self::assertSame(2, $checked);
+        self::assertSame(2, $readIndexes());
+        self::assertTrue($store->complete($claim, 'retained'));
+        self::assertSame('retained', $store->inspect($request)->payload);
     }
 
     public function testRecordRelationLockPreventsSchemaChangesAfterCatalogValidation(): void
