@@ -144,13 +144,7 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
                 ['now' => $now, 'limit' => $limit] + ($after === null ? [] : self::identity($after)));
             $attempts = [];
             foreach ($rows as $row) {
-                $scope = hex2bin(Connection::string($row['scope_hex'] ?? null));
-                $key = hex2bin(Connection::string($row['key_hex'] ?? null));
-                if ($scope === false || $key === false) {
-                    throw new StoreException('Invalid stored identity.');
-                }
-                $attempts[] = new Attempt(new Request($scope, $key, Connection::string($row['fingerprint'] ?? null)),
-                    Connection::string($row['attempt'] ?? null));
+                $attempts[] = Record::discoveredAttempt($row);
             }
             return $attempts;
         });

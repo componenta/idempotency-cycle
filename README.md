@@ -186,7 +186,9 @@ a randomly created test schema and must never target a production database.
 ## Storage safety requirements
 
 Stored record projections also validate state, positive lease/retention values,
-and the syntax of any loaded ownership hash before use. This is a fail-closed
+and the syntax of any loaded ownership hash before use. Unknown discovery
+validates both encoded binary identity components and the attempt/fingerprint
+before returning an attempt; malformed projections fail without decoding warnings. This is a fail-closed
 defense in depth, not support for arbitrary schema changes or database corruption.
 
 System schemas (including `pg_temp`) are rejected. The adapter checks both tables

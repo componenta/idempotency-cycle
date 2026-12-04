@@ -21,8 +21,7 @@ final readonly class Record
     /** @param array<string, mixed> $row */
     public static function fromRow(Request $identity, #[\SensitiveParameter] array $row): self
     {
-        $attempt = new Attempt(new Request($identity->scope, $identity->key, Connection::string($row['fingerprint'] ?? null)),
-            Connection::string($row['attempt'] ?? null));
+        $attempt = self::attemptFromRow($identity->scope, $identity->key, $row);
         $state = Connection::string($row['state'] ?? null);
         $token = $row['token_hash'] ?? null;
         $encoded = $row['payload'] ?? null;
@@ -45,6 +44,42 @@ final readonly class Record
             throw new StoreException('Invalid stored ownership hash.');
         }
         return new self($attempt, $state, $deadline, $lease, $retention, $token, $payload);
+    }
+
+    /** @param array<string,mixed> $row */
+    public static function discoveredAttempt(#[\SensitiveParameter] array $row): Attempt
+    {
+        return self::attemptFromRow(
+            self::decodeIdentity($row['scope_hex'] ?? null),
+            self::decodeIdentity($row['key_hex'] ?? null),
+            $row,
+        );
+    }
+
+    private static function decodeIdentity(#[\SensitiveParameter] mixed $value): string
+    {
+        $hex = Connection::string($value);
+        // PostgreSQL encode(bytea, 'hex') emits lowercase, complete byte pairs.
+        // Validate before decoding to avoid PHP warnings on malformed projections.
+        if (preg_match('/\A(?:[0-9a-f]{2}){1,255}\z/', $hex) !== 1) {
+            throw new StoreException('Invalid stored identity.');
+        }
+        return pack('H*', $hex);
+    }
+
+    /** @param array<string,mixed> $row */
+    private static function attemptFromRow(
+        #[\SensitiveParameter] string $scope,
+        #[\SensitiveParameter] string $key,
+        #[\SensitiveParameter] array $row,
+    ): Attempt {
+        try {
+            return new Attempt(new Request($scope, $key, Connection::string($row['fingerprint'] ?? null)),
+                Connection::string($row['attempt'] ?? null));
+        } catch (\InvalidArgumentException) {
+            // Do not retain traces from constructing value objects with corrupt data.
+            throw new StoreException('Invalid stored idempotency attempt.');
+        }
     }
 
     /** @return array{state:string,deadline:int} */

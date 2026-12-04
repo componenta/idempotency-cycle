@@ -151,6 +151,8 @@ final class RecordTest extends TestCase
             'invalid token type' => ['token_hash' => 123],
             'missing fingerprint' => ['fingerprint' => null],
             'missing attempt' => ['attempt' => null],
+            'malformed fingerprint' => ['fingerprint' => str_repeat('g', 64)],
+            'malformed attempt' => ['attempt' => str_repeat('A', 32)],
             'missing deadline' => ['deadline' => null],
             'noncanonical lease' => ['lease_seconds' => '01'],
             'fractional retention' => ['retention_seconds' => '1.5'],
@@ -176,6 +178,43 @@ final class RecordTest extends TestCase
     {
         $this->expectException(StoreException::class);
         Record::fromRow(self::request(), $row);
+    }
+
+    public function testDiscoveryHydratesExactBinaryIdentitiesAtMaximumLength(): void
+    {
+        $scope = substr(implode('', array_map(chr(...), range(0, 255))), 0, 255);
+        $key = strrev($scope);
+        $request = Request::fromPayload($scope, $key, 'input');
+        $id = str_repeat('a', 32);
+        $row = ['scope_hex' => bin2hex($scope), 'key_hex' => bin2hex($key),
+            'fingerprint' => $request->fingerprint, 'attempt' => $id];
+        self::assertEquals(new Attempt($request, $id), Record::discoveredAttempt($row));
+        $row['scope_hex'] = '00';
+        $row['key_hex'] = 'ff';
+        self::assertEquals(new Attempt(new Request("\0", "\xff", $request->fingerprint), $id),
+            Record::discoveredAttempt($row));
+    }
+
+    /** @return iterable<string,array{array<string,mixed>}> */
+    public static function malformedDiscoveryRows(): iterable
+    {
+        $row = ['scope_hex' => '00', 'key_hex' => 'ff',
+            'fingerprint' => self::request()->fingerprint, 'attempt' => str_repeat('a', 32)];
+        foreach (['scope_hex', 'key_hex'] as $field) {
+            foreach ([null, 1, '', '0', 'gg', 'FF', "00\n", str_repeat('00', 256)] as $i => $value) {
+                yield "$field invalid value $i" => [array_replace($row, [$field => $value])];
+            }
+        }
+        yield 'invalid discovery fingerprint' => [array_replace($row, ['fingerprint' => 'invalid'])];
+        yield 'invalid discovery attempt' => [array_replace($row, ['attempt' => 'invalid'])];
+    }
+
+    /** @param array<string,mixed> $row */
+    #[DataProvider('malformedDiscoveryRows')]
+    public function testMalformedDiscoveryRowsFailClosedWithoutDecodingWarnings(array $row): void
+    {
+        $this->expectException(StoreException::class);
+        Record::discoveredAttempt($row);
     }
 
     public function testExactSignedIntegerLimits(): void
