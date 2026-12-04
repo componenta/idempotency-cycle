@@ -94,17 +94,21 @@ in production. Cycle table prefixes are deliberately not applied.
   expires automatically. Lease deadlines remain exclusive. This requires no
   schema migration; the existing bigint column represents the sentinel. Retained
   results and blocked attempts ignore the newly supplied policy.
-- Per-key operations can proceed concurrently using a shared clock-row lock
-  and a transaction-scoped advisory lock over a schema-namespaced, framed binary
-  identity. All operations on the same identity serialize. Advisory hash
+- Per-key operations can proceed concurrently using a transaction-scoped
+  advisory lock over a schema-namespaced, framed binary identity, followed by
+  a shared clock-row lock. A waiter for a busy identity holds neither storage
+  relation locks nor the clock row. All operations on the same identity serialize. Advisory hash
   collisions can only cause extra contention, not identity aliasing.
   If physical time has advanced, the shared transaction rolls back without
   accessing a record, then retries once through the exclusive clock path.
   An unconfirmed rollback is never retried. Clock advancement, discovery and
   pruning use exclusive clock locks; all key operations hold their locks until
   commit. Older exclusive-only adapter versions serialize against the shared
-  mode without a schema migration. Application callbacks run outside store
-  transactions; benchmark contention and keep retention large enough.
+  mode without a schema migration. When upgrading from a shared-clock-first
+  version, drain old workers before starting new workers: mixed lock orders
+  can cause PostgreSQL deadlock/timeout errors (no unverified claim is released).
+  Application callbacks run outside store transactions; benchmark contention
+  and keep retention large enough.
 
 The adapter uses the physical write driver, never a read replica. Configure
 Cycle reconnect=false and do not share an actively used connection with another
@@ -291,8 +295,9 @@ operation, but its stored value is
 updated only when the observed second advances. Sampling and conditional
 persistence use a single statement after the schema guard; the row remains
 locked until commit, shared on stable per-key operations and exclusive for
-clock advancement/maintenance. Per-key advisory locks are always acquired
-after the shared clock lock, never before. An owned renewal with an
+clock advancement/maintenance. Per-key advisory locks are acquired before
+storage relation and clock-row locks; the exclusive fallback and maintenance
+never request an identity lock while holding the clock. An owned renewal with an
 unchanged deadline and a repeated explicit Unknown transition do not rewrite
 the record; both still lock the clock and confirm the transaction commit.
 Mutating SQL statements also

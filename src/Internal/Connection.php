@@ -45,7 +45,7 @@ final class Connection
      * @param callable(): T $operation
      * @return T
      */
-    public function transaction(#[\SensitiveParameter] callable $operation): mixed
+    public function transaction(#[\SensitiveParameter] callable $operation, ?Request $lockKey = null): mixed
     {
         $unusable = self::$unusableDrivers ??= self::newDriverMap();
         $active = self::$activeDrivers ??= self::newDriverMap();
@@ -80,11 +80,28 @@ final class Connection
                 pg_catalog.set_config('statement_timeout', :statement_timeout, true),
                 pg_catalog.set_config('lock_timeout', :lock_timeout, true)",
                 ['statement_timeout' => $timeout, 'lock_timeout' => $timeout]);
-            $context = $this->one("SELECT set_config('synchronous_commit', CASE WHEN current_setting('synchronous_commit') = 'remote_apply'
+            // Acquire the identity lock before any clock-row or storage-table
+            // locks. A waiter for a hot key must not block unrelated maintenance
+            // or clock advancement. Local statement/lock timeouts are in force.
+            $prefix = '';
+            $projection = '';
+            $parameters = [];
+            if ($lockKey !== null) {
+                $prefix = "WITH keyed AS MATERIALIZED (
+                    SELECT pg_catalog.pg_advisory_xact_lock(
+                        pg_catalog.hashtextextended(CAST(:identity AS text) COLLATE \"C\", 0)) AS held
+                ) ";
+                $projection = ', (SELECT count(*) FROM keyed) AS key_locked';
+                $parameters['identity'] = $this->lockIdentity($lockKey);
+            }
+            $context = $this->one($prefix . "SELECT set_config('synchronous_commit', CASE WHEN current_setting('synchronous_commit') = 'remote_apply'
                     THEN 'remote_apply' ELSE 'on' END, true) AS commit_mode,
                 pg_current_xact_id()::text AS xid, pg_backend_pid() AS pid,
                 current_setting('server_version_num') AS version,
-                current_setting('fsync') AS fsync, current_setting('full_page_writes') AS full_page_writes");
+                current_setting('fsync') AS fsync, current_setting('full_page_writes') AS full_page_writes" . $projection, $parameters);
+            if ($lockKey !== null && self::integer($context['key_locked'] ?? null) !== 1) {
+                throw new StoreException('Cannot establish the idempotency key lock.');
+            }
             $xid = self::string($context['xid'] ?? null);
             $pid = self::integer($context['pid'] ?? null);
             if (self::integer($context['version'] ?? null) < 160000) {
@@ -320,7 +337,7 @@ final class Connection
     public function keyTransaction(Request $request, #[\SensitiveParameter] \Closure $operation): mixed
     {
         try {
-            return $this->transaction(fn (): mixed => $operation($this->sharedNow($request)));
+            return $this->transaction(fn (): mixed => $operation($this->sharedNow()), $request);
         } catch (ClockAdvanceRequired) {
             // No per-key state was accessed. The marker is returned only after
             // confirmed rollback; a failed rollback is quarantined instead.
@@ -328,33 +345,29 @@ final class Connection
         }
     }
 
+    private function lockIdentity(Request $request): string
+    {
+        // Keep the existing ASCII namespace and framing. A hash collision only
+        // serializes unrelated keys; it never replaces the exact bytea identity.
+        return 'componenta/idempotency:' . $this->schema . ':'
+            . bin2hex($request->scope) . ':' . bin2hex($request->key);
+    }
+
     /**
-     * Concurrent independent keys share the already-persisted clock value.
-     * Same-key operations acquire the same transaction-scoped advisory lock.
+     * The key lock is already held. Sample time only after the clock row is locked.
      */
-    private function sharedNow(Request $request): int
+    private function sharedNow(): int
     {
         $this->guardTables();
         $table = $this->table('idempotency_clock');
-        // ASCII, explicitly framed, and schema-namespaced. A hash collision
-        // merely serializes unrelated identities; row identity remains bytea.
-        $identity = 'componenta/idempotency:' . $this->schema . ':'
-            . bin2hex($request->scope) . ':' . bin2hex($request->key);
         $row = $this->one("WITH locked AS MATERIALIZED (
             SELECT observed FROM ONLY $table WHERE singleton = true FOR SHARE
-        ), sampled AS MATERIALIZED (
-            SELECT observed, greatest(observed, floor(extract(epoch FROM clock_timestamp()))::bigint) AS instant
-            FROM locked
-        ), keyed AS MATERIALIZED (
-            SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(CAST(:identity AS text) COLLATE \"C\", 0)) AS held
-            FROM sampled WHERE instant = observed
         )
-        SELECT observed, instant, (SELECT count(*) FROM keyed) AS locked FROM sampled", ['identity' => $identity]);
+        SELECT observed, greatest(observed, floor(extract(epoch FROM clock_timestamp()))::bigint) AS instant FROM locked");
         $observed = self::integer($row['observed'] ?? null);
         $now = self::integer($row['instant'] ?? null);
-        $locked = self::integer($row['locked'] ?? null);
-        if ($now < $observed || $locked !== ($now === $observed ? 1 : 0)) {
-            throw new StoreException('Cannot establish the idempotency key lock.');
+        if ($now < $observed) {
+            throw new StoreException('Invalid idempotency clock observation.');
         }
         if ($now > $observed) {
             // Never upgrade a shared clock lock in place: concurrent upgrades
