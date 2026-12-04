@@ -3,7 +3,7 @@ declare(strict_types=1);
 
 namespace Componenta\Idempotency\Cycle\Internal;
 
-use Componenta\Idempotency\StoreException;
+use Componenta\Idempotency\{Request, StoreException};
 use Cycle\Database\DatabaseInterface;
 use Cycle\Database\Driver\DriverInterface;
 use Cycle\Database\Exception\DBALException;
@@ -279,11 +279,7 @@ final class Connection
         return $this->driver->execute($sql, $parameters);
     }
 
-    /**
-     * Lock the durable high-water mark before sampling database time.
-     * Held until commit, this also serializes all operations in this store.
-     */
-    public function now(): int
+    private function guardTables(): void
     {
         $table = $this->table('idempotency_clock');
         $records = $this->table('idempotency_records');
@@ -314,6 +310,68 @@ final class Connection
         if (self::integer($relations['total'] ?? null) !== 2) {
             throw new StoreException('Idempotency requires two permanent, logged PostgreSQL tables without inheritance, triggers or rewrite rules, row-level security or policies, and with the required immediate primary keys.');
         }
+    }
+
+    /**
+     * @template T
+     * @param \Closure(int): T $operation
+     * @return T
+     */
+    public function keyTransaction(Request $request, #[\SensitiveParameter] \Closure $operation): mixed
+    {
+        try {
+            return $this->transaction(fn (): mixed => $operation($this->sharedNow($request)));
+        } catch (ClockAdvanceRequired) {
+            // No per-key state was accessed. The marker is returned only after
+            // confirmed rollback; a failed rollback is quarantined instead.
+            return $this->transaction(fn (): mixed => $operation($this->now()));
+        }
+    }
+
+    /**
+     * Concurrent independent keys share the already-persisted clock value.
+     * Same-key operations acquire the same transaction-scoped advisory lock.
+     */
+    private function sharedNow(Request $request): int
+    {
+        $this->guardTables();
+        $table = $this->table('idempotency_clock');
+        // ASCII, explicitly framed, and schema-namespaced. A hash collision
+        // merely serializes unrelated identities; row identity remains bytea.
+        $identity = 'componenta/idempotency:' . $this->schema . ':'
+            . bin2hex($request->scope) . ':' . bin2hex($request->key);
+        $row = $this->one("WITH locked AS MATERIALIZED (
+            SELECT observed FROM ONLY $table WHERE singleton = true FOR SHARE
+        ), sampled AS MATERIALIZED (
+            SELECT observed, greatest(observed, floor(extract(epoch FROM clock_timestamp()))::bigint) AS instant
+            FROM locked
+        ), keyed AS MATERIALIZED (
+            SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(CAST(:identity AS text) COLLATE \"C\", 0)) AS held
+            FROM sampled WHERE instant = observed
+        )
+        SELECT observed, instant, (SELECT count(*) FROM keyed) AS locked FROM sampled", ['identity' => $identity]);
+        $observed = self::integer($row['observed'] ?? null);
+        $now = self::integer($row['instant'] ?? null);
+        $locked = self::integer($row['locked'] ?? null);
+        if ($now < $observed || $locked !== ($now === $observed ? 1 : 0)) {
+            throw new StoreException('Cannot establish the idempotency key lock.');
+        }
+        if ($now > $observed) {
+            // Never upgrade a shared clock lock in place: concurrent upgrades
+            // can deadlock. Roll back and take the exclusive path instead.
+            throw new ClockAdvanceRequired();
+        }
+        return $now;
+    }
+
+    /**
+     * Exclusive clock path for advancing time and administrative operations.
+     * Excludes both shared per-key operations and other exclusive operations.
+     */
+    public function now(): int
+    {
+        $this->guardTables();
+        $table = $this->table('idempotency_clock');
         // Only after catalog validation may a statement mutate the clock.
         // Lock first, then sample the volatile time expression exactly once.
         // A data-modifying CTE removes a round trip when the clock advances;

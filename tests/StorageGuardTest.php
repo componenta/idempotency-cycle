@@ -5,7 +5,7 @@ namespace Componenta\Idempotency\Cycle\Tests;
 
 use Componenta\Idempotency\{Attempt, Claim, Completed, Conflict, Executor, InProgress, Policy, Request, StoreException};
 use Componenta\Idempotency\Cycle\PostgresStore;
-use Componenta\Idempotency\Cycle\Internal\Connection;
+use Componenta\Idempotency\Cycle\Internal\{Connection, TransactionFailure};
 use Cycle\Database\Database;
 use Cycle\Database\DatabaseInterface;
 use Cycle\Database\Driver\DriverInterface;
@@ -68,6 +68,75 @@ final class StorageGuardTest extends TestCase
         });
         self::assertSame('outer', $result);
         self::assertSame('reused', $inner->transaction(static fn (): string => 'reused'));
+    }
+
+    public function testIndependentKeysProceedConcurrentlyButSameKeyAndMaintenanceAreFenced(): void
+    {
+        $this->fixture->advance(86400);
+        $held = Request::fromPayload("shared\0", 'held', 'body');
+        $other = Request::fromPayload("shared\0", 'other', 'body');
+        $policy = new Policy(60, 120);
+        $outer = new Connection($this->fixture->connection(), $this->fixture->schema, 5000);
+        $parallel = new PostgresStore($this->fixture->connection(), $this->fixture->schema, 100);
+        $outer->keyTransaction($held, static function (int $now) use ($parallel, $held, $other, $policy): void {
+            $claim = $parallel->acquire($other, $policy);
+            self::assertInstanceOf(Claim::class, $claim);
+            $state = $parallel->inspect($other);
+            self::assertInstanceOf(InProgress::class, $state);
+            self::assertSame($now + 60, $state->leaseUntil);
+            foreach ([
+                static fn () => $parallel->acquire($held, $policy),
+                static fn () => $parallel->inspect($held),
+                static fn () => $parallel->findUnknown(),
+                static fn () => $parallel->pruneExpired(),
+            ] as $blocked) {
+                try {
+                    $blocked();
+                    self::fail('A conflicting key or exclusive maintenance lock was granted.');
+                } catch (StoreException $error) {
+                    self::assertMatchesRegularExpression('/SQLSTATE (55P03|57014)/', $error->getMessage());
+                }
+            }
+            self::assertTrue($parallel->complete($claim, 'independent'));
+        });
+        self::assertNull($parallel->inspect($held));
+        self::assertInstanceOf(Claim::class, $parallel->acquire($held, $policy));
+        self::assertSame('independent', $parallel->inspect($other)->payload);
+    }
+
+    public function testSharedClockAdvanceRetriesOnlyAfterConfirmedRollback(): void
+    {
+        $clock = $this->fixture->table('idempotency_clock');
+        self::assertSame(1, $this->fixture->driver()->execute("UPDATE $clock SET observed = 1"));
+        $real = $this->fixture->connection()->getDriver(DatabaseInterface::WRITE);
+        $driver = $this->createMock(DriverInterface::class);
+        $driver->method('getType')->willReturn('Postgres');
+        $driver->method('isReadonly')->willReturn(false);
+        $driver->method('getTransactionLevel')->willReturnCallback($real->getTransactionLevel(...));
+        $driver->expects(self::once())->method('beginTransaction')->willReturnCallback($real->beginTransaction(...));
+        $driver->expects(self::once())->method('rollbackTransaction')->willReturn(false);
+        $driver->expects(self::never())->method('commitTransaction');
+        $driver->expects(self::once())->method('disconnect')->willReturnCallback($real->disconnect(...));
+        $driver->method('isConnected')->willReturnCallback($real->isConnected(...));
+        $driver->method('execute')->willReturnCallback($real->execute(...));
+        $driver->method('query')->willReturnCallback($real->query(...));
+        $database = $this->createMock(DatabaseInterface::class);
+        $database->method('getDriver')->with(DatabaseInterface::WRITE)->willReturn($driver);
+        $store = new PostgresStore($database, $this->fixture->schema);
+        $request = Request::fromPayload('clock', 'failed-upgrade', 'body');
+        $calls = 0;
+        try {
+            (new Executor($store, new Policy(60, 120)))->execute($request, static function () use (&$calls): string {
+                ++$calls;
+                return 'must not run';
+            });
+            self::fail('An unconfirmed rollback was retried.');
+        } catch (TransactionFailure $error) {
+            self::assertStringContainsString('Rollback unconfirmed', $error->getMessage());
+        }
+        self::assertSame(0, $calls);
+        self::assertFalse($real->isConnected());
+        self::assertNull($this->fixture->store()->inspect($request));
     }
 
     public function testRecordRelationLockPreventsSchemaChangesAfterCatalogValidation(): void

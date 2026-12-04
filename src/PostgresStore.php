@@ -33,8 +33,7 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
     #[\Override]
     public function acquire(Request $request, Policy $policy): Claim|InProgress|Unknown|Completed|Conflict
     {
-        return $this->connection->transaction(function () use ($request, $policy): Claim|InProgress|Unknown|Completed|Conflict {
-            $now = $this->connection->now();
+        return $this->connection->keyTransaction($request, function (int $now) use ($request, $policy): Claim|InProgress|Unknown|Completed|Conflict {
             $record = $this->record($request, $now, true);
             if ($record !== null && !$record->expired($now)) {
                 $status = $record->status($request, $now);
@@ -79,8 +78,7 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
     #[\Override]
     public function inspect(Request $request): InProgress|Unknown|Completed|Conflict|Retryable|null
     {
-        return $this->connection->transaction(function () use ($request): InProgress|Unknown|Completed|Conflict|Retryable|null {
-            $now = $this->connection->now();
+        return $this->connection->keyTransaction($request, function (int $now) use ($request): InProgress|Unknown|Completed|Conflict|Retryable|null {
             $record = $this->record($request, $now, true);
             return $record === null || $record->expired($now) ? null : $record->status($request, $now);
         });
@@ -170,8 +168,7 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
     /** @param callable(Record,int):bool $mutation */
     private function ownerMutation(#[\SensitiveParameter] Claim $claim, #[\SensitiveParameter] callable $mutation): bool
     {
-        return $this->connection->transaction(function () use ($claim, $mutation): bool {
-            $now = $this->connection->now();
+        return $this->connection->keyTransaction($claim->attempt->request, function (int $now) use ($claim, $mutation): bool {
             $record = $this->record($claim->attempt->request, $now, false, true);
             return $record !== null && $record->owned($claim) && $mutation($record, $now);
         });
@@ -180,8 +177,7 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
     /** @param callable(Record,int):bool $mutation */
     private function recoveryMutation(Attempt $attempt, #[\SensitiveParameter] callable $mutation): bool
     {
-        return $this->connection->transaction(function () use ($attempt, $mutation): bool {
-            $now = $this->connection->now();
+        return $this->connection->keyTransaction($attempt->request, function (int $now) use ($attempt, $mutation): bool {
             $record = $this->record($attempt->request, $now, false, true);
             return $record !== null && $record->unknown($now) && $record->matches($attempt) && $mutation($record, $now);
         });
@@ -216,7 +212,7 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
 
     private function change(#[\SensitiveParameter] Record $record, string $state, int $deadline): void
     {
-        // Ownership was checked under the transaction's clock lock. An identical
+        // Ownership was checked under the transaction's key/clock locks. An identical
         // transition needs no new row version; keep the commit confirmation.
         if ($record->state === $state && $record->deadline === $deadline) {
             return;
