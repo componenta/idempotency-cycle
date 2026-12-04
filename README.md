@@ -32,7 +32,8 @@ $result = $executor->execute($request, static fn (): string => 'saved result');
 For a new deployment, the optional `DedicatedDatabaseFactory` creates a fresh,
 nonpersistent, lazily connected Cycle database without query caching, SQL
 parameter logging or a read replica. It uses exception-mode PDO and native
-prepares. The existing constructor accepting a configured database remains valid.
+extended-protocol parameters without separate server-side PREPARE statements,
+so uncached queries do not pay an extra prepare round trip. The existing constructor accepting a configured database remains valid.
 
 ```php
 use Componenta\Idempotency\Cycle\{DedicatedDatabaseFactory, PostgresStore};

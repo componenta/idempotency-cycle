@@ -43,6 +43,9 @@ final class DedicatedDatabaseFactory
             options: [
                 \PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION,
                 \PDO::ATTR_EMULATE_PREPARES => false,
+                // Native extended-protocol parameters without a separate
+                // server-side PREPARE round trip for each uncached statement.
+                \Pdo\Pgsql::ATTR_DISABLE_PREPARES => true,
                 \PDO::ATTR_PERSISTENT => false,
                 \PDO::ATTR_TIMEOUT => $connectTimeoutSeconds,
             ],
