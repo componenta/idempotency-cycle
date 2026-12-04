@@ -208,7 +208,11 @@ PostgreSQL environment used by the integration tests. It checks and measures
 60 independent acquire/complete/replay cycles per worker with one and four
 simultaneous processes, exact 16 MiB and 64 MiB incompressible binary results
 and oversized result rejection, paginated discovery of 120 unresolved attempts,
-and bounded cleanup of 302 terminal records. Both payloads are replayed from
+and bounded cleanup of 302 terminal records. The primary measurement now uses
+DedicatedDatabaseFactory; a separate disposable schema repeats both worker
+waves and payload boundaries on the original borrowed-driver profile. A sparse
+fixture with 20,000 active rows and 12 unknown attempts verifies pagination and
+records EXPLAIN (ANALYZE, BUFFERS) for discovery. Both payloads are replayed from
 an independent connection configured with the default 16 MiB write limit.
 The 64 MiB worker has a 512 MiB PHP memory limit; the other workers use 256 MiB.
 These are test-process budgets, not minimum application memory requirements.

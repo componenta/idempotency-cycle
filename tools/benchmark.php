@@ -2,7 +2,7 @@
 declare(strict_types=1);
 
 use Componenta\Idempotency\{Claim, Policy, Request};
-use Componenta\Idempotency\Cycle\PostgresStore;
+use Componenta\Idempotency\Cycle\{DedicatedDatabaseFactory, PostgresStore};
 use Componenta\Idempotency\Cycle\Tests\Fixture;
 use Componenta\Idempotency\Cycle\Tests\Support\Process;
 
@@ -11,7 +11,7 @@ require dirname(__DIR__) . '/vendor/autoload.php';
 // This is a correctness-checked benchmark, not a timing-sensitive unit test.
 // It only uses a random dedicated test schema; never point the fixture at production.
 /** @return array{wall_ms:float,reports:list<array<string,mixed>>} */
-function runWorkers(Fixture $fixture, array $workers): array
+function runWorkers(Fixture $fixture, array $workers, string $profile = 'dedicated'): array
 {
     $processes = [];
     try {
@@ -19,7 +19,7 @@ function runWorkers(Fixture $fixture, array $workers): array
             $processes[] = $process = new Process([
                 PHP_BINARY, '-d', $name === 'payload-max' ? 'memory_limit=512M' : 'memory_limit=256M',
                 '-d', 'zend.exception_ignore_args=1',
-                __DIR__ . '/benchmark-worker.php', $fixture->schema, $name,
+                __DIR__ . '/benchmark-worker.php', $fixture->schema, $name, $profile,
             ]);
             if ($process->readLine() !== "ready\n") {
                 throw new RuntimeException('Unexpected readiness message.');
@@ -32,7 +32,7 @@ function runWorkers(Fixture $fixture, array $workers): array
         $reports = [];
         foreach ($processes as $process) {
             $report = json_decode($process->readFinalLine(60000), true, 16, JSON_THROW_ON_ERROR);
-            if (!is_array($report)) {
+            if (!is_array($report) || ($report['profile'] ?? null) !== $profile) {
                 throw new RuntimeException('Invalid benchmark report.');
             }
             $reports[] = $report;
@@ -73,6 +73,84 @@ function summarizeWave(array $run, int $workerCount): array
     ];
 }
 
+/**
+ * Compare the same correctness-checked workload on independent installations.
+ * Using separate schemas avoids accidental replay of a previous profile's rows.
+ *
+ * @return array<string,mixed>
+ */
+function measureBorrowedProfile(): array
+{
+    $fixture = new Fixture();
+    try {
+        return [
+            'single_worker' => summarizeWave(runWorkers($fixture, ['single-0'], 'borrowed'), 1),
+            'four_workers' => summarizeWave(runWorkers($fixture, ['parallel-0', 'parallel-1', 'parallel-2', 'parallel-3'], 'borrowed'), 4),
+            'large_payload' => runWorkers($fixture, ['payload'], 'borrowed')['reports'][0],
+            'maximum_payload' => runWorkers($fixture, ['payload-max'], 'borrowed')['reports'][0],
+        ];
+    } finally {
+        $fixture->close();
+    }
+}
+
+/** @return array<string,mixed> */
+function measureSparseDiscovery(): array
+{
+    $fixture = new Fixture();
+    try {
+        $fixture->advance(86400);
+        $clock = $fixture->table('idempotency_clock');
+        $table = $fixture->table();
+        $driver = $fixture->driver();
+        // Test-only bulk fixture: avoid timing thousands of setup acquisitions.
+        // Synthetic credentials never leave this disposable schema.
+        $count = $driver->execute("INSERT INTO $table
+            (scope, operation_key, fingerprint, attempt, token_hash, state, deadline, lease_seconds, retention_seconds, payload)
+            SELECT convert_to('sparse-active', 'UTF8'), convert_to(lpad(i::text, 8, '0'), 'UTF8'),
+                repeat('a', 64), lpad(to_hex(i), 32, '0'), repeat('b', 64), 'active',
+                (SELECT observed + 86400 FROM $clock), 86400, 120, NULL
+            FROM generate_series(1, 20000) AS series(i)");
+        if ($count !== 20000) {
+            throw new RuntimeException('Sparse fixture did not insert every active row.');
+        }
+        $store = new PostgresStore($fixture->connection(), $fixture->schema, 20000);
+        $expected = [];
+        for ($i = 0; $i < 12; ++$i) {
+            $request = Request::fromPayload('sparse-unknown', sprintf('%03d', $i), 'input');
+            $claim = $store->acquire($request, new Policy(600, 120));
+            if (!$claim instanceof Claim || !$store->markUnknown($claim)) {
+                throw new RuntimeException('Cannot prepare sparse unknown workload.');
+            }
+            $expected[] = $claim->attempt->id;
+        }
+        $driver->execute("ANALYZE $table");
+        $started = hrtime(true);
+        $first = $store->findUnknown(7);
+        if (count($first) !== 7) {
+            throw new RuntimeException('Sparse first page is incorrect.');
+        }
+        $second = $store->findUnknown(7, $first[6]->request);
+        if (array_map(static fn ($attempt): string => $attempt->id, [...$first, ...$second]) !== $expected) {
+            throw new RuntimeException('Sparse discovery omitted or reordered attempts.');
+        }
+        $elapsed = (hrtime(true) - $started) / 1e6;
+        $statement = $driver->query("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+            SELECT encode(scope, 'hex') AS scope_hex, encode(operation_key, 'hex') AS key_hex, fingerprint, attempt
+            FROM ONLY $table WHERE state IN ('active', 'unknown')
+                AND (state = 'unknown' OR deadline <= (SELECT observed FROM $clock))
+            ORDER BY scope, operation_key LIMIT 100");
+        try {
+            $plan = json_decode((string) $statement->fetchColumn(), true, 64, JSON_THROW_ON_ERROR);
+        } finally {
+            $statement->close();
+        }
+        return ['active' => $count, 'unknown' => count($expected), 'discovery_ms' => $elapsed, 'explain' => $plan];
+    } finally {
+        $fixture->close();
+    }
+}
+
 $fixture = new Fixture();
 try {
     $single = summarizeWave(runWorkers($fixture, ['single-0']), 1);
@@ -87,7 +165,11 @@ try {
         throw new RuntimeException('Maximum payload verification did not finish.');
     }
 
-    $store = new PostgresStore($fixture->connection(), $fixture->schema, 20000, maxBatchSize: 100);
+    $password = getenv('IDEMPOTENCY_TEST_PASSWORD');
+    $database = DedicatedDatabaseFactory::create((string) getenv('IDEMPOTENCY_TEST_DSN'),
+        (string) (getenv('IDEMPOTENCY_TEST_USER') ?: 'idempotency_test'),
+        $password === false ? null : $password, statementTimeoutMilliseconds: 20000);
+    $store = new PostgresStore($database, $fixture->schema, 20000, maxBatchSize: 100);
     // Retain unresolved attempts and expire the 302 completed benchmark records.
     for ($i = 0; $i < 120; ++$i) {
         $request = Request::fromPayload('benchmark-unknown', sprintf('%03d', $i), 'input');
@@ -126,9 +208,11 @@ try {
     }
 
     echo json_encode([
-        'environment' => ['php' => PHP_VERSION, 'workload' => 'acquire + complete + replay per independent key'],
+        'environment' => ['php' => PHP_VERSION, 'profile' => 'dedicated', 'workload' => 'acquire + complete + replay per independent key'],
         'single_worker' => $single, 'four_workers' => $parallel, 'large_payload' => $large,
         'maximum_payload' => $maximum,
+        'borrowed_profile' => measureBorrowedProfile(),
+        'sparse_discovery' => measureSparseDiscovery(),
         'maintenance' => ['discovered' => 120, 'discovery_ms' => $discoveryMs,
             'pruned' => array_sum($removed), 'cleanup_ms' => $cleanupMs],
     ], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR), PHP_EOL;

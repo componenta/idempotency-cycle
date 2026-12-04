@@ -2,7 +2,7 @@
 declare(strict_types=1);
 
 use Componenta\Idempotency\{Claim, Completed, Executor, InProgress, Policy, Request, StoreException};
-use Componenta\Idempotency\Cycle\PostgresStore;
+use Componenta\Idempotency\Cycle\{DedicatedDatabaseFactory, PostgresStore};
 use Componenta\Idempotency\Cycle\Tests\Fixture;
 use Cycle\Database\DatabaseInterface;
 
@@ -13,7 +13,23 @@ $worker = $argv[2] ?? throw new InvalidArgumentException('Missing worker identif
 if (!str_starts_with($schema, 'idempotency_test_') || !preg_match('/\A[a-z0-9-]+\z/', $worker)) {
     throw new InvalidArgumentException('Benchmark requires a dedicated test schema and worker identifier.');
 }
-$database = Fixture::database($schema);
+$profile = $argv[3] ?? 'dedicated';
+if (!in_array($profile, ['dedicated', 'borrowed'], true)) {
+    throw new InvalidArgumentException('Unknown benchmark connection profile.');
+}
+$databaseForProfile = static function () use ($schema, $profile): DatabaseInterface {
+    if ($profile === 'borrowed') {
+        return Fixture::database($schema);
+    }
+    $password = getenv('IDEMPOTENCY_TEST_PASSWORD');
+    return DedicatedDatabaseFactory::create(
+        (string) getenv('IDEMPOTENCY_TEST_DSN'),
+        (string) (getenv('IDEMPOTENCY_TEST_USER') ?: 'idempotency_test'),
+        $password === false ? null : $password,
+        statementTimeoutMilliseconds: 20000,
+    );
+};
+$database = $databaseForProfile();
 $driver = $database->getDriver(DatabaseInterface::WRITE);
 $driver->connect();
 $maxPayloadBytes = $worker === 'payload-max' ? 64 * 1024 * 1024 : 16 * 1024 * 1024;
@@ -58,7 +74,7 @@ try {
         // Replay via another connection, so a stale in-process value cannot pass.
         // The default-limit reader must also replay results retained under a
         // previously larger write limit; the write limit is not a read filter.
-        $read = new PostgresStore(Fixture::database($schema), $schema, 20000);
+        $read = new PostgresStore($databaseForProfile(), $schema, 20000);
         $readStarted = hrtime(true);
         $result = $read->acquire($request, $policy);
         $readNs = hrtime(true) - $readStarted;
@@ -91,6 +107,7 @@ try {
         }
         $report = ['cycles' => count($samples), 'samples_ns' => $samples];
     }
+    $report['profile'] = $profile;
     $report['elapsed_ns'] = hrtime(true) - $started;
     $report['baseline_bytes'] = $baseline;
     $report['peak_bytes'] = memory_get_peak_usage(true);
