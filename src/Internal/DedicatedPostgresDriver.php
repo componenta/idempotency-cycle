@@ -41,8 +41,9 @@ final class DedicatedPostgresDriver extends PostgresDriver
     /**
      * @param non-empty-string $query
      * @param iterable<array-key,mixed> $parameters
-     * @return StatementInterface&\Traversable<array-key,mixed>
      */
+    // Cycle's non-generic StatementInterface extends Traversable without an item type.
+    // @phpstan-ignore missingType.iterableValue
     protected function statement(string $query, #[\SensitiveParameter] iterable $parameters = [], bool $retry = true): StatementInterface
     {
         // Cycle 2.24 retries connection failures outside transactions even with
