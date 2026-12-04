@@ -45,6 +45,7 @@ final class ConnectionConfigurationTest extends TestCase
         self::assertSame(\PDO::ERRMODE_EXCEPTION, $options[\PDO::ATTR_ERRMODE]);
         self::assertFalse($options[\PDO::ATTR_EMULATE_PREPARES]);
         self::assertFalse($options[\PDO::ATTR_PERSISTENT]);
+        self::assertSame(5, $options[\PDO::ATTR_TIMEOUT]);
     }
 
     /** @return iterable<string,array{string}> */
@@ -78,6 +79,26 @@ final class ConnectionConfigurationTest extends TestCase
         $this->expectException(\InvalidArgumentException::class);
         $this->expectExceptionMessage('Use null instead of empty database credentials.');
         DedicatedDatabaseFactory::create('pgsql:host=127.0.0.1;dbname=unused', $user, $password);
+    }
+
+    /** @return iterable<string,array{int,int,int}> */
+    public static function invalidDedicatedTimeouts(): iterable
+    {
+        yield 'zero statement timeout' => [0, 5, 30000];
+        yield 'overflow statement timeout' => [2147483648, 5, 30000];
+        yield 'zero idle timeout' => [5000, 5, 0];
+        yield 'overflow idle timeout' => [5000, 5, 2147483648];
+        yield 'too short connection timeout' => [5000, 1, 30000];
+        yield 'overflow connection timeout' => [5000, 2147483648, 30000];
+    }
+
+    #[DataProvider('invalidDedicatedTimeouts')]
+    public function testDedicatedFactoryRejectsUnboundedOrInvalidTimeouts(int $statement, int $connect, int $idle): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        DedicatedDatabaseFactory::create('pgsql:host=127.0.0.1;dbname=unused',
+            statementTimeoutMilliseconds: $statement, connectTimeoutSeconds: $connect,
+            idleTransactionTimeoutMilliseconds: $idle);
     }
 
     /** @return iterable<string,array{int,bool}> */

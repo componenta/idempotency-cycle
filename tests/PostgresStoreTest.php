@@ -65,6 +65,41 @@ final class PostgresStoreTest extends TestCase
         }
     }
 
+    public function testDedicatedSessionHasFiniteTimeoutsOutsideStoreTransactions(): void
+    {
+        $dsn = (string) getenv('IDEMPOTENCY_TEST_DSN');
+        $user = (string) (getenv('IDEMPOTENCY_TEST_USER') ?: 'idempotency_test');
+        $password = getenv('IDEMPOTENCY_TEST_PASSWORD');
+        $database = DedicatedDatabaseFactory::create($dsn, $user, $password === false ? null : $password,
+            statementTimeoutMilliseconds: 150, connectTimeoutSeconds: 3, idleTransactionTimeoutMilliseconds: 10000);
+        $driver = $database->getDriver(DatabaseInterface::WRITE);
+        try {
+            $read = static function (string $sql) use ($driver): mixed {
+                $statement = $driver->query($sql);
+                try {
+                    return $statement->fetchColumn();
+                } finally {
+                    $statement->close();
+                }
+            };
+            self::assertSame('150ms', $read('SHOW statement_timeout'));
+            self::assertSame('10s', $read('SHOW idle_in_transaction_session_timeout'));
+            $store = new PostgresStore($database, $this->fixture->schema);
+            $request = Request::fromPayload('timeouts', 'baseline', 'input');
+            self::assertInstanceOf(Claim::class, $store->acquire($request, new Policy(60, 120)));
+            self::assertSame('150ms', $read('SHOW statement_timeout'));
+            try {
+                $read('SELECT pg_sleep(1)');
+                self::fail('Session timeout did not cancel the statement.');
+            } catch (\Cycle\Database\Exception\DBALException $error) {
+                self::assertStringContainsString('statement timeout', $error->getMessage());
+            }
+            self::assertInstanceOf(InProgress::class, $store->inspect($request));
+        } finally {
+            $driver->disconnect();
+        }
+    }
+
     public function testMaximumLeaseExpiresButTerminalMaxIsReservedForIndefiniteRetention(): void
     {
         $this->fixture->driver()->execute("UPDATE " . $this->fixture->table('idempotency_clock')

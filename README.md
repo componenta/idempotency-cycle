@@ -45,11 +45,13 @@ $store = new PostgresStore($database, 'idempotency');
 Pass `null` instead of an empty username or password to use the DSN or
 libpq defaults. Create a separate database/driver for each independent worker and use a separate
 migration role for `Schema::install`. Do not reuse the factory-created database
-for concurrent application transactions. The factory disables BEGIN reconnect;
-Cycle 2.24 can still reconnect a failed query outside a transaction, including
-commit confirmation. The same-backend check rejects that confirmation rather
-than returning an unverified claim. The factory does not guarantee server
-settings, failover durability, network deadlines or safe third-party logging.
+for concurrent application transactions. The dedicated factory disables both BEGIN reconnect and Cycle 2.24's
+out-of-transaction query retry. It sets PDO's finite connection timeout
+(default 5 seconds) and initializes finite session statement and idle-in-transaction
+timeouts (defaults 5000 ms and 30000 ms). The statement baseline applies before
+SET LOCAL and to commit confirmation. Set these through the factory's named
+timeout arguments. The factory does not guarantee failover durability,
+end-to-end network deadlines or safe third-party logging.
 
 Installation is explicit, transactional and fails if the tables already exist.
 The schema must exist and its name must be lowercase ASCII, 1–63 bytes, starting
@@ -111,8 +113,8 @@ The search path, row-security and timeout settings share one transaction-local
 setup round trip; they are restored on commit and rollback.
 Timeouts are installed before assigning the transaction ID. The default timeout
 is 5000 ms; it does not cover transaction startup, the post-commit confirmation
-query or end-to-end network time. Configure a finite baseline PostgreSQL `statement_timeout` for the dedicated
-runtime role or connection startup so it also applies before the transaction
+query or end-to-end network time. For a borrowed driver, configure a finite baseline PostgreSQL `statement_timeout`
+for the runtime role or connection startup so it also applies before the transaction
 local settings and after commit; the adapter preserves the caller's session
 settings. `connect_timeout` and suitable TCP keepalive settings are additional
 operational controls, not end-to-end response deadlines. Durable
