@@ -204,7 +204,7 @@ final class PostgresStoreTest extends TestCase
         self::assertSame(0, $maximum->pruneExpired(10000));
     }
 
-    public function testInstallationCreatesBothMaintenanceIndexes(): void
+    public function testInstallationCreatesMaintenanceAndSplitDiscoveryIndexes(): void
     {
         $statement = $this->fixture->driver()->query(
             "SELECT indexname FROM pg_catalog.pg_indexes WHERE schemaname = :schema",
@@ -217,6 +217,55 @@ final class PostgresStoreTest extends TestCase
         }
         self::assertContains('idempotency_terminal_expiry', $indexes);
         self::assertContains('idempotency_unresolved_identity', $indexes);
+        self::assertContains('idempotency_unknown_identity', $indexes);
+        self::assertContains('idempotency_active_deadline', $indexes);
+    }
+
+    public function testDiscoveryIndexUpgradePreservesRecordsAndMixedStatePagination(): void
+    {
+        $this->fixture->advance(86400);
+        $schema = $this->fixture->schema;
+        $driver = $this->fixture->driver();
+        // Simulate an existing installation without the new indexes.
+        $driver->execute('DROP INDEX "' . $schema . '"."idempotency_unknown_identity"');
+        $driver->execute('DROP INDEX "' . $schema . '"."idempotency_active_deadline"');
+        $store = $this->fixture->store();
+        $expected = [];
+        foreach (["\0", 'a', "a\0", 'aa', "\xff"] as $i => $scope) {
+            $claim = $store->acquire(Request::fromPayload($scope, "\0", 'input'), new Policy(2, 120));
+            self::assertInstanceOf(Claim::class, $claim);
+            if ($i % 2 === 0) {
+                self::assertTrue($store->markUnknown($claim));
+            }
+            $expected[] = $claim->attempt;
+        }
+        $this->fixture->advance(2);
+        $live = $store->acquire(Request::fromPayload('live', 'key', 'input'), new Policy(60, 120));
+        self::assertInstanceOf(Claim::class, $live);
+        $check = static function () use ($store, $expected): void {
+            $actual = [];
+            $cursor = null;
+            do {
+                $page = $store->findUnknown(2, $cursor);
+                foreach ($page as $attempt) {
+                    $actual[] = $attempt;
+                    $cursor = $attempt->request;
+                }
+            } while (count($page) === 2);
+            self::assertEquals($expected, $actual);
+        };
+        $check(); // Same semantics on the old physical schema.
+        Schema::upgradeDiscoveryIndexes($this->fixture->connection(), $schema);
+        $check();
+        self::assertInstanceOf(InProgress::class, $store->inspect($live->attempt->request));
+        self::assertTrue($store->complete($live, 'verified'));
+        try {
+            Schema::upgradeDiscoveryIndexes($this->fixture->connection(), $schema);
+            self::fail('A duplicate one-time migration was accepted.');
+        } catch (StoreException) {
+            $check();
+            self::assertSame('verified', $store->inspect($live->attempt->request)->payload);
+        }
     }
 
     public function testDefaultDiscoveryAndCleanupBatchSizeIsExactlyOneHundred(): void

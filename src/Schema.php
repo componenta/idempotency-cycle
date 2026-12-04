@@ -41,6 +41,34 @@ final class Schema
                 WHERE state IN ('completed', 'retryable')");
             $connection->execute("CREATE INDEX idempotency_unresolved_identity ON $records (scope, operation_key)
                 INCLUDE (state, deadline, fingerprint, attempt) WHERE state IN ('active', 'unknown')");
+            self::createDiscoveryIndexes($connection);
         });
+    }
+
+    /** One-time, transactional index migration for installations predating the split discovery query. */
+    public static function upgradeDiscoveryIndexes(
+        #[\SensitiveParameter] DatabaseInterface $database,
+        string $schema = 'public',
+        int $timeoutMilliseconds = 5000,
+    ): void {
+        $connection = new Connection($database, $schema, $timeoutMilliseconds);
+        $connection->transaction(static function () use ($connection): void {
+            $clock = $connection->table('idempotency_clock');
+            $records = $connection->table('idempotency_records');
+            // Take both relation locks before any clock-row lock. A concurrent
+            // operation cannot hold a weaker table lock while waiting for us.
+            $connection->execute("LOCK TABLE ONLY $clock, ONLY $records IN SHARE ROW EXCLUSIVE MODE");
+            $connection->now(); // Validate the physical relations under those locks.
+            self::createDiscoveryIndexes($connection);
+        });
+    }
+
+    private static function createDiscoveryIndexes(Connection $connection): void
+    {
+        $records = $connection->table('idempotency_records');
+        $connection->execute("CREATE INDEX idempotency_unknown_identity ON $records (scope, operation_key)
+            INCLUDE (fingerprint, attempt) WHERE state = 'unknown'");
+        $connection->execute("CREATE INDEX idempotency_active_deadline ON $records (deadline, scope, operation_key)
+            INCLUDE (fingerprint, attempt) WHERE state = 'active'");
     }
 }

@@ -4,7 +4,7 @@ declare(strict_types=1);
 namespace Componenta\Idempotency\Cycle;
 
 use Componenta\Idempotency\{Attempt, Claim, Completed, Conflict, InProgress, Policy, PrunableStoreInterface, RecoveryStoreInterface, Request, RetentionDeadline, Retryable, StoreException, StoreInterface, Unknown, UnknownAttemptProviderInterface};
-use Componenta\Idempotency\Cycle\Internal\{Connection, Record};
+use Componenta\Idempotency\Cycle\Internal\{Connection, Record, UnknownDiscoveryQuery};
 use Cycle\Database\DatabaseInterface;
 use Cycle\Database\Injection\Parameter;
 
@@ -136,11 +136,8 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
         $this->validateLimit($limit);
         return $this->connection->transaction(function () use ($limit, $after): array {
             $now = $this->connection->now();
-            $cursor = $after === null ? '' : " AND (scope, operation_key) > (decode(:scope, 'hex'), decode(:key, 'hex'))";
-            $rows = $this->connection->all("SELECT encode(scope, 'hex') AS scope_hex, encode(operation_key, 'hex') AS key_hex, fingerprint, attempt
-                FROM ONLY $this->table WHERE state IN ('active', 'unknown') AND (state = 'unknown' OR deadline <= :now)$cursor
-                ORDER BY scope, operation_key LIMIT CAST(:limit AS bigint)",
-                ['now' => $now, 'limit' => $limit] + ($after === null ? [] : self::identity($after)));
+            $query = UnknownDiscoveryQuery::build($this->table, $now, $limit, $after);
+            $rows = $this->connection->all($query['sql'], $query['parameters']);
             $attempts = [];
             foreach ($rows as $row) {
                 $attempts[] = Record::discoveredAttempt($row);

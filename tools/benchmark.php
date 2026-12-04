@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 use Componenta\Idempotency\{Claim, Policy, Request};
 use Componenta\Idempotency\Cycle\{DedicatedDatabaseFactory, PostgresStore};
+use Componenta\Idempotency\Cycle\Internal\UnknownDiscoveryQuery;
 use Componenta\Idempotency\Cycle\Tests\Fixture;
 use Componenta\Idempotency\Cycle\Tests\Support\Process;
 
@@ -135,17 +136,27 @@ function measureSparseDiscovery(): array
             throw new RuntimeException('Sparse discovery omitted or reordered attempts.');
         }
         $elapsed = (hrtime(true) - $started) / 1e6;
-        $statement = $driver->query("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
-            SELECT encode(scope, 'hex') AS scope_hex, encode(operation_key, 'hex') AS key_hex, fingerprint, attempt
-            FROM ONLY $table WHERE state IN ('active', 'unknown')
-                AND (state = 'unknown' OR deadline <= (SELECT observed FROM $clock))
-            ORDER BY scope, operation_key LIMIT 100");
+        $clockStatement = $driver->query("SELECT observed FROM $clock");
         try {
-            $plan = json_decode((string) $statement->fetchColumn(), true, 64, JSON_THROW_ON_ERROR);
+            $now = (int) $clockStatement->fetchColumn();
         } finally {
-            $statement->close();
+            $clockStatement->close();
         }
-        return ['active' => $count, 'unknown' => count($expected), 'discovery_ms' => $elapsed, 'explain' => $plan];
+        $query = UnknownDiscoveryQuery::build($table, $now, 100, null);
+        $explain = static function (string $sql, array $parameters) use ($driver): array {
+            $statement = $driver->query('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ' . $sql, $parameters);
+            try {
+                return json_decode((string) $statement->fetchColumn(), true, 64, JSON_THROW_ON_ERROR);
+            } finally {
+                $statement->close();
+            }
+        };
+        $plan = $explain($query['sql'], $query['parameters']);
+        $previous = $explain("SELECT encode(scope, 'hex') AS scope_hex, encode(operation_key, 'hex') AS key_hex, fingerprint, attempt
+            FROM ONLY $table WHERE state IN ('active', 'unknown') AND (state = 'unknown' OR deadline <= :now)
+            ORDER BY scope, operation_key LIMIT 100", ['now' => $now]);
+        return ['active' => $count, 'unknown' => count($expected), 'discovery_ms' => $elapsed,
+            'explain' => $plan, 'previous_query_explain' => $previous];
     } finally {
         $fixture->close();
     }

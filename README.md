@@ -55,6 +55,14 @@ timeout arguments. The factory does not guarantee failover durability,
 end-to-end network deadlines or safe third-party logging.
 
 Installation is explicit, transactional and fails if the tables already exist.
+New installations include separate partial indexes for explicit Unknown and
+active lease expiry. For older installations the split query is immediately
+compatible, but run the one-time migration
+`Schema::upgradeDiscoveryIndexes($migrationDatabase, 'idempotency', 60000)`
+to add both indexes. Schedule maintenance because this transactional DDL locks
+the two tables; choose a timeout suitable for the table size. No rows are
+removed or rewritten by the migration. Running it twice fails rather than
+silently accepting an index of the wrong definition.
 The schema must exist and its name must be lowercase ASCII, 1–63 bytes, starting
 with a letter or underscore. The default schema is public; use a dedicated schema
 in production. Cycle table prefixes are deliberately not applied.
@@ -220,7 +228,8 @@ and bounded cleanup of 302 terminal records. The primary measurement now uses
 DedicatedDatabaseFactory; a separate disposable schema repeats both worker
 waves and payload boundaries on the original borrowed-driver profile. A sparse
 fixture with 20,000 active rows and 12 unknown attempts verifies pagination and
-records EXPLAIN (ANALYZE, BUFFERS) for discovery. Both payloads are replayed from
+records EXPLAIN (ANALYZE, BUFFERS) for the actual split discovery query and the
+previous combined predicate on the same fixture. Both payloads are replayed from
 an independent connection configured with the default 16 MiB write limit.
 The 64 MiB worker has a 512 MiB PHP memory limit; the other workers use 256 MiB.
 These are test-process budgets, not minimum application memory requirements.
