@@ -78,8 +78,11 @@ in production. Cycle table prefixes are deliberately not applied.
   permits key reuse. Include transaction delays and the full retry horizon in
   the retention policy; do not assume a minimum remaining TTL after a successful call.
   A fresh acquisition rejects lease or retention durations that would overflow
-  when added to its clock sample. Settlement checks the actual deadline again;
-  retained results and blocked attempts ignore the newly supplied policy.
+  when added to its clock sample. At settlement, a terminal deadline reaching
+  or exceeding PHP_INT_MAX is represented by RetentionDeadline::NEVER and never
+  expires automatically. Lease deadlines remain exclusive. This requires no
+  schema migration; the existing bigint column represents the sentinel. Retained
+  results and blocked attempts ignore the newly supplied policy.
 - The clock row also provides a simple, global serialization point per schema.
   Transactions are short; application callbacks run outside them. This is a
   correctness-first implementation, not a high-throughput partitioned store.

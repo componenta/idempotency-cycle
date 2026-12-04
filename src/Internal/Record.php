@@ -3,7 +3,7 @@ declare(strict_types=1);
 
 namespace Componenta\Idempotency\Cycle\Internal;
 
-use Componenta\Idempotency\{Attempt, Claim, Completed, Conflict, InProgress, Request, Retryable, StoreException, Unknown};
+use Componenta\Idempotency\{Attempt, Claim, Completed, Conflict, InProgress, Request, RetentionDeadline, Retryable, StoreException, Unknown};
 
 /** @internal Immutable snapshot of the locked store row. */
 final readonly class Record
@@ -96,7 +96,7 @@ final readonly class Record
 
     public function expired(int $now): bool
     {
-        return ($this->state === 'completed' || $this->state === 'retryable') && $now >= $this->deadline;
+        return ($this->state === 'completed' || $this->state === 'retryable') && RetentionDeadline::isExpired($this->deadline, $now);
     }
 
     public function unknown(int $now): bool

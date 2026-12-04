@@ -3,7 +3,7 @@ declare(strict_types=1);
 
 namespace Componenta\Idempotency\Cycle\Tests;
 
-use Componenta\Idempotency\{Attempt, Claim, Completed, Conflict, Executor, InProgress, Policy, Request, Retryable, StoreException, Unknown};
+use Componenta\Idempotency\{Attempt, Claim, Completed, Conflict, Executor, InProgress, Policy, Request, RetentionDeadline, Retryable, StoreException, Unknown};
 use Componenta\Idempotency\Cycle\{DedicatedDatabaseFactory, PostgresStore, Schema};
 use Componenta\Idempotency\Cycle\Tests\Support\Process;
 use Cycle\Database\DatabaseInterface;
@@ -65,27 +65,38 @@ final class PostgresStoreTest extends TestCase
         }
     }
 
-    public function testMaximumRepresentableDeadlineRemainsUsableAndExpiresExactly(): void
+    public function testMaximumLeaseExpiresButTerminalMaxIsReservedForIndefiniteRetention(): void
     {
         $this->fixture->driver()->execute("UPDATE " . $this->fixture->table('idempotency_clock')
-            . " SET observed = :now", ['now' => PHP_INT_MAX - 1]);
+            . " SET observed = :now", ['now' => PHP_INT_MAX - 2]);
         $store = $this->fixture->store();
         $request = Request::fromPayload('boundary', 'maximum-deadline', 'body');
-        $claim = $store->acquire($request, new Policy(1, 1));
+        $claim = $store->acquire($request, new Policy(2, 2));
+        $active = $store->acquire(Request::fromPayload('boundary', 'active', 'body'), new Policy(2, 2));
+        $finite = $store->acquire(Request::fromPayload('boundary', 'finite', 'body'), new Policy(2, 1));
         self::assertInstanceOf(Claim::class, $claim);
-        $active = $store->inspect($request);
-        self::assertInstanceOf(InProgress::class, $active);
-        self::assertSame(PHP_INT_MAX, $active->leaseUntil);
+        self::assertInstanceOf(Claim::class, $active);
+        self::assertInstanceOf(Claim::class, $finite);
+        self::assertSame(PHP_INT_MAX, $store->inspect($request)->leaseUntil);
         self::assertTrue($store->complete($claim, 'result'));
-        $completed = $store->inspect($request);
-        self::assertInstanceOf(Completed::class, $completed);
-        self::assertSame(PHP_INT_MAX, $completed->expiresAt);
+        self::assertTrue($store->complete($finite, 'finite'));
+        self::assertSame(RetentionDeadline::NEVER, $store->inspect($request)->expiresAt);
         $this->fixture->advance(1);
-        self::assertNull($store->inspect($request));
+        self::assertNull($store->inspect($finite->attempt->request));
         self::assertSame(1, $store->pruneExpired());
+        self::assertInstanceOf(InProgress::class, $store->inspect($active->attempt->request));
+        $this->fixture->advance(1);
+        self::assertInstanceOf(Unknown::class, $store->inspect($active->attempt->request));
+        self::assertFalse($store->renew($active));
+        self::assertTrue($store->resolveCompleted($active->attempt, 'late'));
+        self::assertSame('late', $store->inspect($active->attempt->request)->payload);
+        self::assertSame(0, $store->pruneExpired());
+        self::assertSame('result', $store->acquire($request, new Policy(1, 1))->payload);
+        self::assertSame(Conflict::FingerprintMismatch, $store->acquire(
+            Request::fromPayload('boundary', 'maximum-deadline', 'different'), new Policy(1, 1)));
         $this->expectException(StoreException::class);
         $this->expectExceptionMessage('Timestamp overflow');
-        $store->acquire($request, new Policy(1, 1));
+        $store->acquire(Request::fromPayload('boundary', 'new', 'body'), new Policy(1, 1));
     }
 
     public function testDefaultAndMaximumBatchAndPayloadConfiguration(): void
@@ -489,46 +500,51 @@ final class PostgresStoreTest extends TestCase
         self::assertInstanceOf(Claim::class, $store->acquire($request, $this->policy));
     }
 
-    public function testOverflowDuringRenewalAndSettlementDoesNotChangeTheClaim(): void
+    public function testLateRetentionOverflowCanSettleAndRenewalStillFailsClosed(): void
     {
         $clock = $this->fixture->table('idempotency_clock');
         $this->fixture->driver()->execute("UPDATE $clock SET observed = :instant", ['instant' => PHP_INT_MAX - 100]);
         $store = $this->fixture->store();
-        $request = Request::fromPayload('scope', 'mutation-overflow', 'body');
-        $claim = $store->acquire($request, new Policy(80, 100));
-        self::assertInstanceOf(Claim::class, $claim);
+        $claims = [];
+        foreach (['complete', 'abandon', 'recover-complete', 'recover-retry'] as $key) {
+            $claim = $store->acquire(Request::fromPayload('overflow', $key, 'input'), new Policy(80, 100));
+            self::assertInstanceOf(Claim::class, $claim);
+            $claims[] = $claim;
+        }
         $this->fixture->advance(30);
-        $before = $store->inspect($request);
+        $before = $store->inspect($claims[0]->attempt->request);
         self::assertInstanceOf(InProgress::class, $before);
         self::assertSame(PHP_INT_MAX - 20, $before->leaseUntil);
-        foreach ([
-            static fn (): bool => $store->renew($claim),
-            static fn (): bool => $store->complete($claim, 'not saved'),
-            static fn (): bool => $store->abandon($claim),
-        ] as $mutation) {
-            try {
-                $mutation();
-                self::fail('An overflowing deadline was accepted.');
-            } catch (StoreException $e) {
-                self::assertStringContainsString('Timestamp overflow', $e->getMessage());
-                self::assertEquals($before, $store->inspect($request));
-            }
+        try {
+            $store->renew($claims[0]);
+            self::fail('An overflowing lease renewal was accepted.');
+        } catch (StoreException $e) {
+            self::assertStringContainsString('Timestamp overflow', $e->getMessage());
         }
-        self::assertTrue($store->markUnknown($claim));
-        foreach ([
-            static fn (): bool => $store->resolveCompleted($claim->attempt, 'not saved'),
-            static fn (): bool => $store->resolveRetryable($claim->attempt),
-        ] as $mutation) {
-            try {
-                $mutation();
-                self::fail('An overflowing recovery deadline was accepted.');
-            } catch (StoreException $e) {
-                self::assertStringContainsString('Timestamp overflow', $e->getMessage());
-                $unknown = $store->inspect($request);
-                self::assertInstanceOf(Unknown::class, $unknown);
-                self::assertSame($claim->attempt->id, $unknown->attempt->id);
-            }
+        self::assertEquals($before, $store->inspect($claims[0]->attempt->request));
+        self::assertTrue($store->complete($claims[0], 'completed'));
+        self::assertTrue($store->abandon($claims[1]));
+        self::assertTrue($store->markUnknown($claims[2]));
+        self::assertTrue($store->markUnknown($claims[3]));
+        self::assertTrue($store->resolveCompleted($claims[2]->attempt, 'recovered'));
+        self::assertTrue($store->resolveRetryable($claims[3]->attempt));
+        $fresh = $this->fixture->store();
+        foreach ($claims as $i => $claim) {
+            $result = $fresh->inspect($claim->attempt->request);
+            self::assertInstanceOf($i % 2 === 0 ? Completed::class : Retryable::class, $result);
+            self::assertSame(RetentionDeadline::NEVER, $result->expiresAt);
+            self::assertFalse($fresh->complete($claim, 'stale'));
         }
+        $next = $fresh->acquire($claims[1]->attempt->request, new Policy(1, 1));
+        self::assertInstanceOf(Claim::class, $next);
+        self::assertNotSame($claims[1]->attempt->id, $next->attempt->id);
+        self::assertTrue($fresh->complete($next, 'retried'));
+        $this->fixture->advance(70);
+        self::assertSame(1, $store->pruneExpired());
+        self::assertSame('completed', $fresh->inspect($claims[0]->attempt->request)->payload);
+        self::assertSame('recovered', $fresh->inspect($claims[2]->attempt->request)->payload);
+        self::assertInstanceOf(Retryable::class, $fresh->inspect($claims[3]->attempt->request));
+        self::assertSame([], $fresh->findUnknown());
     }
 
     public function testFullLengthBinaryIdentityAndPrefixDoNotAlias(): void

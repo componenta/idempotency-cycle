@@ -3,7 +3,7 @@ declare(strict_types=1);
 
 namespace Componenta\Idempotency\Cycle;
 
-use Componenta\Idempotency\{Attempt, Claim, Completed, Conflict, InProgress, Policy, PrunableStoreInterface, RecoveryStoreInterface, Request, Retryable, StoreException, StoreInterface, Unknown, UnknownAttemptProviderInterface};
+use Componenta\Idempotency\{Attempt, Claim, Completed, Conflict, InProgress, Policy, PrunableStoreInterface, RecoveryStoreInterface, Request, RetentionDeadline, Retryable, StoreException, StoreInterface, Unknown, UnknownAttemptProviderInterface};
 use Componenta\Idempotency\Cycle\Internal\{Connection, Record};
 use Cycle\Database\DatabaseInterface;
 
@@ -158,11 +158,11 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
             $now = $this->connection->now();
             return $this->connection->execute("DELETE FROM ONLY $this->table AS r USING (
                 SELECT scope, operation_key, attempt, state, deadline FROM ONLY $this->table
-                WHERE state IN ('completed', 'retryable') AND deadline <= :now
+                WHERE state IN ('completed', 'retryable') AND deadline <= :now AND deadline <> :never
                 ORDER BY deadline, scope, operation_key LIMIT CAST(:limit AS bigint)
             ) AS expired WHERE r.scope = expired.scope AND r.operation_key = expired.operation_key
                 AND r.attempt = expired.attempt AND r.state = expired.state AND r.deadline = expired.deadline",
-                ['now' => $now, 'limit' => $limit]);
+                ['now' => $now, 'limit' => $limit, 'never' => RetentionDeadline::NEVER]);
         });
     }
 
@@ -191,7 +191,7 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
         if ($payload !== null && strlen($payload) > $this->maxPayloadBytes) {
             throw new StoreException('Result exceeds the configured payload limit.');
         }
-        $deadline = self::deadline($now, $record->retentionSeconds);
+        $deadline = RetentionDeadline::calculate($now, $record->retentionSeconds);
         $payloadExpression = $payload === null ? 'NULL' : "decode(:payload, 'base64')";
         $parameters = self::identity($record->attempt->request) + self::expected($record) + [
             'state' => $payload === null ? 'retryable' : 'completed', 'deadline' => $deadline,
@@ -237,9 +237,10 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
         if ($readPayload) {
             // Do not fetch or encode large results for conflicts or expired records.
             $payload = "CASE WHEN state = 'completed' AND fingerprint = :fingerprint
-                AND deadline > :now THEN encode(payload, 'base64') ELSE NULL END";
+                AND (deadline > :now OR deadline = :never) THEN encode(payload, 'base64') ELSE NULL END";
             $parameters['fingerprint'] = $request->fingerprint;
             $parameters['now'] = $now;
+            $parameters['never'] = RetentionDeadline::NEVER;
         }
         $row = $this->connection->one("SELECT fingerprint, attempt, $token AS token_hash, state, deadline,
             lease_seconds, retention_seconds, $payload AS payload FROM ONLY $this->table
