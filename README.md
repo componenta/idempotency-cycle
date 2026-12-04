@@ -112,6 +112,27 @@ in production. Cycle table prefixes are deliberately not applied.
   Application callbacks run outside store transactions; benchmark contention
   and keep retention large enough.
 
+The default `ConcurrencyMode::PerKey` assumes that advisory-lock acquisition
+is restricted to trusted database roles. PostgreSQL advisory lock identities
+are database-wide, not schema-private. If unrelated or untrusted roles can
+acquire arbitrary advisory locks in the same database, use the explicit
+`ConcurrencyMode::ExclusiveClock` profile for every idempotency worker:
+
+```php
+$store = new PostgresStore(
+    $database,
+    'idempotency',
+    concurrencyMode: \Componenta\Idempotency\Cycle\ConcurrencyMode::ExclusiveClock,
+);
+```
+
+This profile uses no advisory locks, requires no schema migration, and safely
+serializes with per-key transactions through the same clock row. It sacrifices
+parallelism, but avoids denial of service through advisory-lock namespace
+collisions. A dedicated database with trusted roles is preferable for parallel
+mode. See [advisory-lock privileges](docs/advisory-lock-privileges.md) before
+enabling per-key mode in a shared database.
+
 The adapter uses the physical write driver, never a read replica. Configure
 Cycle reconnect=false and do not share an actively used connection with another
 fiber or transaction. Ordinary methods reject an existing transaction. A

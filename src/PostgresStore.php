@@ -19,6 +19,7 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
         int $timeoutMilliseconds = 5000,
         private readonly int $maxPayloadBytes = 16777216,
         private readonly int $maxBatchSize = 1000,
+        ConcurrencyMode $concurrencyMode = ConcurrencyMode::PerKey,
     ) {
         if ($maxPayloadBytes < 0 || $maxPayloadBytes > 67108864) {
             throw new \InvalidArgumentException('Payload limit must be between 0 and 64 MiB.');
@@ -26,7 +27,7 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
         if ($maxBatchSize < 100 || $maxBatchSize > 10000) {
             throw new \InvalidArgumentException('Batch size must be between 100 and 10000.');
         }
-        $this->connection = new Connection($database, $schema, $timeoutMilliseconds);
+        $this->connection = new Connection($database, $schema, $timeoutMilliseconds, $concurrencyMode);
         $this->table = $this->connection->table('idempotency_records');
     }
 

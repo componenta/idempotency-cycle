@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace Componenta\Idempotency\Cycle\Internal;
 
 use Componenta\Idempotency\{Request, StoreException};
+use Componenta\Idempotency\Cycle\ConcurrencyMode;
 use Cycle\Database\DatabaseInterface;
 use Cycle\Database\Driver\DriverInterface;
 use Cycle\Database\Exception\DBALException;
@@ -23,6 +24,7 @@ final class Connection
         #[\SensitiveParameter] DatabaseInterface $database,
         private readonly string $schema,
         private readonly int $timeoutMilliseconds,
+        private readonly ConcurrencyMode $concurrencyMode = ConcurrencyMode::PerKey,
     ) {
         if (preg_match('/\A[a-z_][a-z0-9_]{0,62}\z/', $schema) !== 1
             || str_starts_with($schema, 'pg_') || $schema === 'information_schema') {
@@ -340,6 +342,9 @@ final class Connection
      */
     public function keyTransaction(#[\SensitiveParameter] Request $request, #[\SensitiveParameter] \Closure $operation): mixed
     {
+        if ($this->concurrencyMode === ConcurrencyMode::ExclusiveClock) {
+            return $this->transaction(fn (): mixed => $operation($this->now()));
+        }
         try {
             return $this->transaction(fn (): mixed => $operation($this->sharedNow()), $request);
         } catch (ClockAdvanceRequired) {

@@ -4,7 +4,7 @@ declare(strict_types=1);
 namespace Componenta\Idempotency\Cycle\Tests;
 
 use Componenta\Idempotency\{Attempt, Claim, Completed, Conflict, Executor, InProgress, Policy, Request, StoreException};
-use Componenta\Idempotency\Cycle\PostgresStore;
+use Componenta\Idempotency\Cycle\{ConcurrencyMode, PostgresStore};
 use Componenta\Idempotency\Cycle\Internal\{Connection, TransactionFailure};
 use Cycle\Database\Database;
 use Cycle\Database\DatabaseInterface;
@@ -103,6 +103,57 @@ final class StorageGuardTest extends TestCase
         self::assertNull($parallel->inspect($held));
         self::assertInstanceOf(Claim::class, $parallel->acquire($held, $policy));
         self::assertSame('independent', $parallel->inspect($other)->payload);
+    }
+
+    public function testExclusiveClockProfileDoesNotDependOnAdvisoryLockNamespace(): void
+    {
+        $this->fixture->advance(86400);
+        $request = Request::fromPayload('untrusted-database', 'shared-key', 'input');
+        $policy = new Policy(60, 120);
+        $holder = $this->fixture->connection()->getDriver(DatabaseInterface::WRITE);
+        self::assertTrue($holder->beginTransaction());
+        try {
+            $identity = 'componenta/idempotency:' . $this->fixture->schema . ':'
+                . bin2hex($request->scope) . ':' . bin2hex($request->key);
+            $holder->execute("SELECT pg_catalog.pg_advisory_xact_lock(
+                pg_catalog.hashtextextended(CAST(:identity AS text) COLLATE \"C\", 0))", ['identity' => $identity]);
+
+            $parallel = new PostgresStore($this->fixture->connection(), $this->fixture->schema, 100);
+            try {
+                $parallel->acquire($request, $policy);
+                self::fail('Per-key mode bypassed an existing advisory lock.');
+            } catch (StoreException $error) {
+                self::assertMatchesRegularExpression('/SQLSTATE (55P03|57014)/', $error->getMessage());
+            }
+
+            // The explicit exclusive profile is immune to an unrelated role
+            // holding this advisory lock. It still uses the real durable clock.
+            $exclusive = new PostgresStore($this->fixture->connection(), $this->fixture->schema, 1000,
+                concurrencyMode: ConcurrencyMode::ExclusiveClock);
+            $claim = $exclusive->acquire($request, $policy);
+            self::assertInstanceOf(Claim::class, $claim);
+            self::assertTrue($exclusive->markUnknown($claim));
+            self::assertEquals([$claim->attempt], $exclusive->findUnknown());
+            self::assertTrue($exclusive->resolveCompleted($claim->attempt, "\0saved\xff"));
+        } finally {
+            self::assertTrue($holder->rollbackTransaction());
+        }
+        self::assertSame("\0saved\xff", $parallel->acquire($request, $policy)->payload);
+
+        // Both profiles remain compatible: the exclusive clock cannot enter
+        // while a per-key operation holds a shared clock lock.
+        $outer = new Connection($this->fixture->connection(), $this->fixture->schema, 5000);
+        $exclusive = new PostgresStore($this->fixture->connection(), $this->fixture->schema, 100,
+            concurrencyMode: ConcurrencyMode::ExclusiveClock);
+        $outer->keyTransaction($request, static function () use ($exclusive, $request): void {
+            try {
+                $exclusive->inspect($request);
+                self::fail('Exclusive profile bypassed the shared clock lock.');
+            } catch (StoreException $error) {
+                self::assertMatchesRegularExpression('/SQLSTATE (55P03|57014)/', $error->getMessage());
+            }
+        });
+        self::assertSame("\0saved\xff", $exclusive->inspect($request)->payload);
     }
 
     public function testClockAdvanceWhenSharedPredicateMissesUsesOneTransaction(): void
