@@ -6,6 +6,7 @@ namespace Componenta\Idempotency\Cycle\Internal;
 use Componenta\Idempotency\StoreException;
 use Cycle\Database\Config\PostgresDriverConfig;
 use Cycle\Database\Driver\Postgres\PostgresDriver;
+use Cycle\Database\Driver\Statement;
 use Cycle\Database\StatementInterface;
 
 /** @internal Used only by the dedicated factory; borrowed drivers are not changed. */
@@ -50,8 +51,19 @@ final class DedicatedPostgresDriver extends PostgresDriver
     // @phpstan-ignore missingType.iterableValue
     protected function statement(string $query, #[\SensitiveParameter] iterable $parameters = [], bool $retry = true): StatementInterface
     {
-        // Cycle 2.24 retries connection failures outside transactions even with
-        // reconnect=false. Never retry confirmation on another backend.
-        return parent::statement($query, $parameters, false);
+        // Cycle 2.24 interpolates all bound values when a statement fails,
+        // even with logging disabled. It can exhaust PHP memory or embed
+        // binary results in diagnostic SQL before Connection sanitizes it.
+        // Keep native binding and Cycle's exception classification, but never
+        // interpolate parameters, log the statement, or retry on another backend.
+        try {
+            $statement = $this->bindParameters($this->prepare($query), $parameters);
+            if (!$statement->execute()) {
+                throw new StoreException('Dedicated PostgreSQL statement execution failed.');
+            }
+            return new Statement($statement);
+        } catch (\Throwable $failure) {
+            throw $this->mapException($failure, $query);
+        }
     }
 }

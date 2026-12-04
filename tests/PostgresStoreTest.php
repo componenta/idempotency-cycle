@@ -114,6 +114,31 @@ final class PostgresStoreTest extends TestCase
         }
     }
 
+    public function testDedicatedStatementFailureNeverInterpolatesBoundValues(): void
+    {
+        $database = $this->fixture->dedicatedConnection();
+        $driver = $database->getDriver(DatabaseInterface::WRITE);
+        // Conversion failure is independent of the content of this parameter.
+        $query = 'SELECT CAST(:payload AS bigint)';
+        $payload = 'idempotency-private-value-6e8ac';
+        try {
+            $statement = $driver->query($query, ['payload' => $payload]);
+            $statement->close();
+            self::fail('Invalid conversion was accepted.');
+        } catch (\Cycle\Database\Exception\StatementException $error) {
+            self::assertSame($query, $error->getQuery());
+            self::assertStringNotContainsString($payload, $error->getQuery());
+            $previous = $error->getPrevious();
+            self::assertInstanceOf(\PDOException::class, $previous);
+            self::assertSame('22P02', $previous->errorInfo[0] ?? $previous->getCode());
+        }
+        // A server-side statement failure outside a transaction does not poison
+        // the connection. The adapter can use it for the next operation.
+        $store = new PostgresStore($database, $this->fixture->schema);
+        $request = Request::fromPayload('faults', 'uninterpolated', 'input');
+        self::assertInstanceOf(Claim::class, $store->acquire($request, $this->policy));
+    }
+
     public function testDedicatedSessionHasFiniteTimeoutsOutsideStoreTransactions(): void
     {
         $dsn = (string) getenv('IDEMPOTENCY_TEST_DSN');

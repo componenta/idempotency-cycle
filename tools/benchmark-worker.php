@@ -32,7 +32,7 @@ $databaseForProfile = static function () use ($schema, $profile): DatabaseInterf
 $database = $databaseForProfile();
 $driver = $database->getDriver(DatabaseInterface::WRITE);
 $driver->connect();
-$maxPayloadBytes = $worker === 'payload-max' ? 64 * 1024 * 1024 : 16 * 1024 * 1024;
+$maxPayloadBytes = in_array($worker, ['payload-max', 'payload-fault'], true) ? 64 * 1024 * 1024 : 16 * 1024 * 1024;
 $store = new PostgresStore($database, $schema, 20000, maxPayloadBytes: $maxPayloadBytes);
 
 echo "ready\n";
@@ -44,7 +44,39 @@ memory_reset_peak_usage();
 $baseline = memory_get_usage(true);
 $started = hrtime(true);
 try {
-    if ($worker === 'payload' || $worker === 'payload-max') {
+    if ($worker === 'payload-fault') {
+        if ($profile !== 'dedicated') {
+            throw new RuntimeException('The constrained failure worker requires the dedicated driver.');
+        }
+        $request = Request::fromPayload('benchmark-fault', 'large-result', 'synthetic input');
+        $policy = new Policy(600, 86400);
+        $claim = $store->acquire($request, $policy);
+        if (!$claim instanceof Claim) {
+            throw new RuntimeException('Expected a new claim.');
+        }
+        // A fixture CHECK constraint rejects the definitive payload. Zeros
+        // exercise the worst-case escaping expansion on Cycle's old error path.
+        $payload = str_repeat("\0", $maxPayloadBytes);
+        try {
+            $store->complete($claim, $payload);
+            throw new RuntimeException('Expected server-side payload rejection.');
+        } catch (StoreException $error) {
+            if ($error->getMessage() !== 'PostgreSQL driver failure (SQLSTATE 23514).') {
+                throw $error;
+            }
+        }
+        unset($payload);
+        if (!$store->inspect($request) instanceof InProgress
+            || !$store->complete($claim, 'x')) {
+            throw new RuntimeException('Failed statement corrupted ownership or connection reuse.');
+        }
+        $result = $store->inspect($request);
+        if (!$result instanceof Completed || $result->payload !== 'x') {
+            throw new RuntimeException('Recovery after a large rejected payload failed.');
+        }
+        $report = ['payload_bytes' => $maxPayloadBytes, 'sqlstate' => '23514',
+            'memory_limit' => ini_get('memory_limit'), 'recovered' => true];
+    } elseif ($worker === 'payload' || $worker === 'payload-max') {
         $request = Request::fromPayload('benchmark-payload', $worker, 'synthetic input');
         $policy = new Policy(600, 86400);
         $claim = $store->acquire($request, $policy);

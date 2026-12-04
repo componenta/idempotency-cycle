@@ -147,7 +147,12 @@ for writes, avoiding the base64 encoding copy and its wire expansion. Borrowed
 drivers retain the portable base64 write path. Both paths replay exact bytes
 through PostgreSQL base64 output (which is more compact than text hex bytea).
 PHP/driver allocations can still require several times the result size in
-process memory. A lower configured
+process memory. The dedicated driver does not interpolate query parameters on
+statement failure and never retries a failed statement on another backend.
+A 64 MiB rejected binary write is exercised under a 256 MiB PHP memory limit;
+the caller must receive a sanitized SQLSTATE and retain the original claim.
+Borrowed Cycle drivers still control their own error formatting and may allocate
+large interpolated SQL before the adapter can sanitize the exception. A lower configured
 write limit does not restrict replay of previously stored larger results.
 Size the PHP memory budget for the largest retained result plus application
 overhead; memory exhaustion is not a recoverable StoreException. For example,

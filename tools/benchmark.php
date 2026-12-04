@@ -96,6 +96,26 @@ function measureBorrowedProfile(): array
 }
 
 /** @return array<string,mixed> */
+function measureFailedPayload(): array
+{
+    $fixture = new Fixture();
+    try {
+        $fixture->driver()->execute('ALTER TABLE ' . $fixture->table()
+            . ' ADD CHECK (payload IS NULL OR octet_length(payload) <= 1)');
+        // This worker runs with 256 MiB, unlike the successful 64 MiB replay
+        // benchmark's larger budget. Completion must report a recoverable error.
+        $report = runWorkers($fixture, ['payload-fault'])['reports'][0];
+        if (($report['recovered'] ?? null) !== true || ($report['sqlstate'] ?? null) !== '23514'
+            || ($report['payload_bytes'] ?? null) !== 64 * 1024 * 1024) {
+            throw new RuntimeException('Large rejected payload verification did not finish.');
+        }
+        return $report;
+    } finally {
+        $fixture->close();
+    }
+}
+
+/** @return array<string,mixed> */
 function measureSparseDiscovery(): array
 {
     $fixture = new Fixture();
@@ -222,6 +242,7 @@ try {
         'environment' => ['php' => PHP_VERSION, 'profile' => 'dedicated', 'workload' => 'acquire + complete + replay per independent key'],
         'single_worker' => $single, 'four_workers' => $parallel, 'large_payload' => $large,
         'maximum_payload' => $maximum,
+        'large_payload_failure' => measureFailedPayload(),
         'borrowed_profile' => measureBorrowedProfile(),
         'sparse_discovery' => measureSparseDiscovery(),
         'maintenance' => ['discovered' => 120, 'discovery_ms' => $discoveryMs,
