@@ -10,7 +10,7 @@
         "@default": true
     },
     "timeoutsAsEscaped": true,
-    "testFrameworkExtraArgs": "--filter=/^(?!.*testConcurrentProcessesGrantOnlyOneClaimAndRetainItAfterExit).*(ConnectionFailureTest|CommitConfirmationTest|ConnectionConfigurationTest|RecordTest|PostgresStoreTest|StorageGuardTest|StorageHooksGuardTest|InheritanceGuardTest|ExecutorFailureTest)/",
+    "testFrameworkExtraArgs": "--filter=/^(?!.*testConcurrentProcessesGrantOnlyOneClaimAndRetainItAfterExit).*(ConnectionFailureTest|CommitConfirmationTest|ConnectionConfigurationTest|RecordTest|PostgresStoreTest|StorageGuardTest|StorageHooksGuardTest|InheritanceGuardTest|ExecutorFailureTest|CommitSafetyTest::testDedicatedDriverDoesNotReconnectAnOutsideTransactionQuery)/",
     "minMsi": 90,
     "minCoveredMsi": 90,
     "logs": {

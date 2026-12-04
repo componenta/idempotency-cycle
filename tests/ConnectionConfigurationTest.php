@@ -3,12 +3,12 @@ declare(strict_types=1);
 
 namespace Componenta\Idempotency\Cycle\Tests;
 
-use Componenta\Idempotency\Cycle\DedicatedDatabaseFactory;
+use Componenta\Idempotency\Cycle\{ConcurrencyMode, DedicatedDatabaseFactory};
 use Componenta\Idempotency\Cycle\Internal\{Connection, CursorFailure, TransactionFailure};
 use Cycle\Database\Config\Postgres\DsnConnectionConfig;
 use Cycle\Database\Config\PostgresDriverConfig;
 use Cycle\Database\Driver\Postgres\PostgresDriver;
-use Componenta\Idempotency\StoreException;
+use Componenta\Idempotency\{Request, StoreException};
 use Cycle\Database\DatabaseInterface;
 use Cycle\Database\Driver\DriverInterface;
 use Cycle\Database\StatementInterface;
@@ -46,6 +46,31 @@ final class ConnectionConfigurationTest extends TestCase
         self::assertFalse($options[\PDO::ATTR_EMULATE_PREPARES]);
         self::assertFalse($options[\PDO::ATTR_PERSISTENT]);
         self::assertSame(5, $options[\PDO::ATTR_TIMEOUT]);
+        self::assertTrue((new Connection($first, 'audit', 1000))->supportsNativePayload());
+        $borrowed = $this->createStub(DriverInterface::class);
+        $borrowed->method('getType')->willReturn('Postgres');
+        $borrowed->method('isReadonly')->willReturn(false);
+        self::assertFalse($this->connection($borrowed)->supportsNativePayload());
+        self::assertSame(['schema' => 'audit', 'timeoutMilliseconds' => 1000],
+            (new Connection($first, 'audit', 1000))->__debugInfo());
+    }
+
+    /** @return iterable<string,array{int,int,int}> */
+    public static function validDedicatedTimeouts(): iterable
+    {
+        yield 'minimum' => [1, 2, 1];
+        yield 'maximum' => [2147483647, 2147483647, 2147483647];
+    }
+
+    #[DataProvider('validDedicatedTimeouts')]
+    public function testDedicatedFactoryAcceptsInclusiveTimeoutBoundaries(int $statement, int $connect, int $idle): void
+    {
+        $database = DedicatedDatabaseFactory::create('pgsql:host=127.0.0.1;dbname=unused',
+            statementTimeoutMilliseconds: $statement, connectTimeoutSeconds: $connect,
+            idleTransactionTimeoutMilliseconds: $idle);
+        $driver = $database->getDriver(DatabaseInterface::WRITE);
+        self::assertFalse($driver->isConnected());
+        self::assertSame($connect, $driver->__debugInfo()['options']->connection->getOptions()[\PDO::ATTR_TIMEOUT]);
     }
 
     /** @return iterable<string,array{string}> */
@@ -353,6 +378,66 @@ final class ConnectionConfigurationTest extends TestCase
         self::assertSame(0, $level);
     }
 
+    /** @return iterable<string,array{string,array<string,mixed>,string}> */
+    public static function malformedLockAndClockProjections(): iterable
+    {
+        foreach ([null, 0, 2, '0', 'invalid'] as $i => $count) {
+            yield 'invalid key lock ' . $i => ['key', ['key_locked' => $count],
+                $count === null || $count === 'invalid' ? 'Invalid integer' : 'Cannot establish the idempotency key lock'];
+        }
+        yield 'shared time regressed' => ['shared', ['observed' => 101, 'instant' => 100], 'Invalid idempotency clock observation'];
+        yield 'exclusive time regressed' => ['exclusive', ['observed' => 101, 'instant' => 100, 'updated' => 0], 'Cannot persist the idempotency clock'];
+        yield 'advance without update' => ['exclusive', ['observed' => 100, 'instant' => 101, 'updated' => 0], 'Cannot persist the idempotency clock'];
+        yield 'multiple updates' => ['exclusive', ['observed' => 100, 'instant' => 101, 'updated' => 2], 'Cannot persist the idempotency clock'];
+        yield 'spurious update' => ['exclusive', ['observed' => 100, 'instant' => 100, 'updated' => 1], 'Cannot persist the idempotency clock'];
+        yield 'missing update count' => ['exclusive', ['observed' => 100, 'instant' => 101], 'Invalid integer'];
+    }
+
+    /** @param array<string,mixed> $projection */
+    #[DataProvider('malformedLockAndClockProjections')]
+    public function testMalformedLockAndClockProjectionsFailBeforeRecordAccess(string $phase, array $projection, string $message): void
+    {
+        $level = 0;
+        $calls = 0;
+        $driver = $this->createMock(DriverInterface::class);
+        $driver->method('getType')->willReturn('Postgres');
+        $driver->method('isReadonly')->willReturn(false);
+        $driver->method('getTransactionLevel')->willReturnCallback(static function () use (&$level): int {
+            return $level;
+        });
+        $driver->expects(self::once())->method('beginTransaction')->willReturnCallback(static function () use (&$level): bool {
+            $level = 1;
+            return true;
+        });
+        $driver->expects(self::once())->method('rollbackTransaction')->willReturnCallback(static function () use (&$level): bool {
+            self::assertSame(1, $level);
+            $level = 0;
+            return true;
+        });
+        $driver->expects(self::never())->method('commitTransaction');
+        $driver->expects(self::never())->method('disconnect');
+        $driver->method('execute')->willReturn(0);
+        $rows = [self::healthyContext() + ($phase === 'key' ? $projection : ['key_locked' => 1])];
+        if ($phase !== 'key') {
+            $rows[] = ['total' => 2];
+            $rows[] = $projection;
+        }
+        $statements = array_map(fn (array $row): StatementInterface => $this->statement($row), $rows);
+        $driver->expects(self::exactly(count($statements)))->method('query')->willReturnOnConsecutiveCalls(...$statements);
+        $connection = $this->connection($driver, $phase === 'exclusive' ? ConcurrencyMode::ExclusiveClock : ConcurrencyMode::PerKey);
+        try {
+            $connection->keyTransaction(Request::fromPayload('scope', 'key', 'input'), static function (int $now) use (&$calls): void {
+                ++$calls;
+            });
+            self::fail('Invalid locking/clock result was accepted.');
+        } catch (StoreException $error) {
+            self::assertNotInstanceOf(TransactionFailure::class, $error);
+            self::assertStringContainsString($message, $error->getMessage());
+        }
+        self::assertSame(0, $calls);
+        self::assertSame(0, $level);
+    }
+
     /** @return iterable<string,array{string}> */
     public static function durableModes(): iterable
     {
@@ -402,10 +487,10 @@ final class ConnectionConfigurationTest extends TestCase
         return $statement;
     }
 
-    private function connection(DriverInterface $driver): Connection
+    private function connection(DriverInterface $driver, ConcurrencyMode $mode = ConcurrencyMode::PerKey): Connection
     {
         $database = $this->createMock(DatabaseInterface::class);
         $database->expects(self::atLeastOnce())->method('getDriver')->with(DatabaseInterface::WRITE)->willReturn($driver);
-        return new Connection($database, 'audit', 1000);
+        return new Connection($database, 'audit', 1000, $mode);
     }
 }

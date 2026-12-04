@@ -31,7 +31,7 @@ final class Fixture
         }
     }
 
-    public static function database(string $schema, ?string $dsn = null): DatabaseInterface
+    public static function database(string $schema, ?string $dsn = null, bool $emulated = false): DatabaseInterface
     {
         $dsn ??= getenv('IDEMPOTENCY_TEST_DSN') ?: null;
         if ($dsn === null || $dsn === '') {
@@ -43,6 +43,7 @@ final class Fixture
                 dsn: $dsn,
                 user: (string) (getenv('IDEMPOTENCY_TEST_USER') ?: 'idempotency_test'),
                 password: $password === false ? null : $password,
+                options: [\PDO::ATTR_EMULATE_PREPARES => $emulated],
             ),
             schema: $schema,
             reconnect: false,
@@ -50,9 +51,9 @@ final class Fixture
         return new Database('idempotency-tests', '', $driver);
     }
 
-    public function connection(?string $dsn = null): DatabaseInterface
+    public function connection(?string $dsn = null, bool $emulated = false): DatabaseInterface
     {
-        return $this->databases[] = self::database($this->schema, $dsn);
+        return $this->databases[] = self::database($this->schema, $dsn, $emulated);
     }
 
     public function dedicatedConnection(?string $dsn = null): DatabaseInterface

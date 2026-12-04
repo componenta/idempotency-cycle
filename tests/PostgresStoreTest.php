@@ -114,6 +114,33 @@ final class PostgresStoreTest extends TestCase
         }
     }
 
+    public function testBorrowedEmulatedPreparesUseThePortableBinaryTransport(): void
+    {
+        $database = $this->fixture->connection(emulated: true);
+        $driver = $database->getDriver(DatabaseInterface::WRITE);
+        self::assertTrue($driver->__debugInfo()['options']->connection->getOptions()[\PDO::ATTR_EMULATE_PREPARES]);
+        $store = new PostgresStore($database, $this->fixture->schema);
+        $payload = "\0\xff'\"\\\0" . implode('', array_map(chr(...), range(0, 255)));
+        $request = Request::fromPayload('emulated', "binary\0key", 'input');
+        $claim = $store->acquire($request, $this->policy);
+        self::assertInstanceOf(Claim::class, $claim);
+        self::assertTrue($store->complete($claim, $payload));
+        $fresh = new PostgresStore($this->fixture->dedicatedConnection(), $this->fixture->schema);
+        self::assertSame($payload, $fresh->inspect($request)->payload);
+    }
+
+    public function testDedicatedDefaultSessionTimeoutsAreEffective(): void
+    {
+        $driver = $this->fixture->dedicatedConnection()->getDriver(DatabaseInterface::WRITE);
+        $statement = $driver->query("SELECT current_setting('statement_timeout') AS statement_timeout,
+            current_setting('idle_in_transaction_session_timeout') AS idle_timeout");
+        try {
+            self::assertSame(['statement_timeout' => '5s', 'idle_timeout' => '30s'], $statement->fetch());
+        } finally {
+            $statement->close();
+        }
+    }
+
     public function testDedicatedStatementFailureNeverInterpolatesBoundValues(): void
     {
         $database = $this->fixture->dedicatedConnection();
