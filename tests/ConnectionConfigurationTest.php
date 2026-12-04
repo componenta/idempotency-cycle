@@ -4,7 +4,7 @@ declare(strict_types=1);
 namespace Componenta\Idempotency\Cycle\Tests;
 
 use Componenta\Idempotency\Cycle\DedicatedDatabaseFactory;
-use Componenta\Idempotency\Cycle\Internal\{Connection, TransactionFailure};
+use Componenta\Idempotency\Cycle\Internal\{Connection, CursorFailure, TransactionFailure};
 use Cycle\Database\Config\Postgres\DsnConnectionConfig;
 use Cycle\Database\Config\PostgresDriverConfig;
 use Cycle\Database\Driver\Postgres\PostgresDriver;
@@ -166,6 +166,54 @@ final class ConnectionConfigurationTest extends TestCase
             self::fail('Fetch failure was ignored.');
         } catch (\RuntimeException $error) {
             self::assertSame($fault, $error);
+        }
+    }
+
+    /** @return iterable<string,array{bool,bool}> */
+    public static function simultaneousCursorFailures(): iterable
+    {
+        yield 'single row database errors' => [false, true];
+        yield 'multiple rows database errors' => [true, true];
+        yield 'single row custom errors' => [false, false];
+        yield 'multiple rows custom errors' => [true, false];
+    }
+
+    #[DataProvider('simultaneousCursorFailures')]
+    public function testReadAndCloseFailuresPreserveBothCauses(bool $all, bool $databaseErrors): void
+    {
+        $read = new \RuntimeException('custom read failure');
+        $close = new \RuntimeException('custom close failure');
+        if ($databaseErrors) {
+            $read = new \PDOException('private read data');
+            $read->errorInfo = ['22000', 0, 'private read data'];
+            $close = new \PDOException('private close data');
+            $close->errorInfo = ['08006', 0, 'private close data'];
+        }
+        $statement = $this->createMock(StatementInterface::class);
+        $statement->expects(self::once())->method($all ? 'fetchAll' : 'fetch')->willThrowException($read);
+        $statement->expects(self::once())->method('close')->willThrowException($close);
+        $driver = $this->createMock(DriverInterface::class);
+        $driver->method('getType')->willReturn('Postgres');
+        $driver->method('isReadonly')->willReturn(false);
+        $driver->expects(self::once())->method('query')->willReturn($statement);
+        $connection = $this->connection($driver);
+        try {
+            $all ? $connection->all('SELECT value') : $connection->one('SELECT value');
+            self::fail('Simultaneous cursor failures were ignored.');
+        } catch (CursorFailure $error) {
+            if ($databaseErrors) {
+                self::assertInstanceOf(StoreException::class, $error->getPrevious());
+                self::assertSame('PostgreSQL driver failure (SQLSTATE 22000).', $error->getPrevious()->getMessage());
+                self::assertNull($error->getPrevious()->getPrevious());
+                self::assertInstanceOf(StoreException::class, $error->closeFailure);
+                self::assertSame('PostgreSQL driver failure (SQLSTATE 08006).', $error->closeFailure->getMessage());
+                self::assertNull($error->closeFailure->getPrevious());
+                self::assertStringNotContainsString('private read data', (string) $error);
+                self::assertStringNotContainsString('private close data', (string) $error->closeFailure);
+            } else {
+                self::assertSame($read, $error->getPrevious());
+                self::assertSame($close, $error->closeFailure);
+            }
         }
     }
 

@@ -7,6 +7,7 @@ use Componenta\Idempotency\StoreException;
 use Cycle\Database\DatabaseInterface;
 use Cycle\Database\Driver\DriverInterface;
 use Cycle\Database\Exception\DBALException;
+use Cycle\Database\StatementInterface;
 
 /** @internal */
 final class Connection
@@ -225,10 +226,12 @@ final class Connection
         $statement = $this->driver->query($sql, $parameters);
         try {
             $row = $statement->fetch();
-            return $row === false ? null : self::associativeRow($row);
-        } finally {
-            $statement->close();
+            $result = $row === false ? null : self::associativeRow($row);
+        } catch (\Throwable $failure) {
+            self::closeAfterReadFailure($statement, $failure);
         }
+        $statement->close();
+        return $result;
     }
 
     /** @param non-empty-string $sql
@@ -243,10 +246,23 @@ final class Connection
             foreach ($statement->fetchAll() as $row) {
                 $rows[] = self::associativeRow($row);
             }
-            return $rows;
-        } finally {
-            $statement->close();
+        } catch (\Throwable $failure) {
+            self::closeAfterReadFailure($statement, $failure);
         }
+        $statement->close();
+        return $rows;
+    }
+
+    private static function closeAfterReadFailure(
+        #[\SensitiveParameter] StatementInterface $statement,
+        #[\SensitiveParameter] \Throwable $failure,
+    ): never {
+        try {
+            $statement->close();
+        } catch (\Throwable $closeFailure) {
+            throw new CursorFailure(self::safeFailure($failure), self::safeFailure($closeFailure));
+        }
+        throw $failure;
     }
 
     /** @param non-empty-string $sql

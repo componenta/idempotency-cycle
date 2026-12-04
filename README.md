@@ -301,7 +301,9 @@ Fault tests also leave an owned transaction open deliberately on failed COMMIT
 or ROLLBACK and verify that the adapter disconnects the session and a separate
 connection can make progress. Cleanup failure never replaces the original error
 as the exception's previous cause; internal diagnostics retain rollback and
-disconnect errors when present. Driver-only unit tests cover failed ownership
+disconnect errors when present. If both cursor reading and cursor closure fail,
+the adapter retains the read error as the primary cause and a separately
+sanitized close failure, including when confirmation fails after commit. Driver-only unit tests cover failed ownership
 checks, disconnect postconditions, rejection of unsafe database configuration
 and reuse after a confirmed rollback separately from the real PostgreSQL suite.
 The Unix subprocess helper uses nonblocking pipes and monotonic deadlines for

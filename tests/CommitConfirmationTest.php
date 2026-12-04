@@ -3,7 +3,7 @@ declare(strict_types=1);
 
 namespace Componenta\Idempotency\Cycle\Tests;
 
-use Componenta\Idempotency\Cycle\Internal\{Connection, TransactionFailure};
+use Componenta\Idempotency\Cycle\Internal\{Connection, CursorFailure, TransactionFailure};
 use Componenta\Idempotency\StoreException;
 use Cycle\Database\DatabaseInterface;
 use Cycle\Database\Driver\DriverInterface;
@@ -27,6 +27,7 @@ final class CommitConfirmationTest extends TestCase
         yield 'query failure' => [false, 'query', false];
         yield 'fetch failure' => [false, 'fetch', false];
         yield 'cursor close failure' => [['status' => 'committed', 'pid' => 42], 'close', false];
+        yield 'simultaneous fetch and close failures' => [false, 'both', false];
     }
 
     /** @param array<string,mixed>|false $row */
@@ -37,6 +38,7 @@ final class CommitConfirmationTest extends TestCase
         $committed = false;
         $operations = 0;
         $fault = new \RuntimeException('Injected confirmation failure: ' . $failureAt);
+        $closeFault = new \RuntimeException('Injected independent close failure.');
         $driver = $this->createMock(DriverInterface::class);
         $driver->method('getType')->willReturn('Postgres');
         $driver->method('isReadonly')->willReturn(false);
@@ -69,14 +71,14 @@ final class CommitConfirmationTest extends TestCase
         if ($failureAt !== 'query') {
             $confirmation = $this->createMock(StatementInterface::class);
             $fetch = $confirmation->expects(self::once())->method('fetch');
-            if ($failureAt === 'fetch') {
+            if ($failureAt === 'fetch' || $failureAt === 'both') {
                 $fetch->willThrowException($fault);
             } else {
                 $fetch->willReturn($row);
             }
             $close = $confirmation->expects(self::once())->method('close');
-            if ($failureAt === 'close') {
-                $close->willThrowException($fault);
+            if ($failureAt === 'close' || $failureAt === 'both') {
+                $close->willThrowException($failureAt === 'both' ? $closeFault : $fault);
             }
         }
         $queries = 0;
@@ -117,6 +119,11 @@ final class CommitConfirmationTest extends TestCase
             self::assertNull($error->disconnectFailure);
             if ($failureAt === '') {
                 self::assertInstanceOf(StoreException::class, $error->getPrevious());
+            } elseif ($failureAt === 'both') {
+                $cursor = $error->getPrevious();
+                self::assertInstanceOf(CursorFailure::class, $cursor);
+                self::assertSame($fault, $cursor->getPrevious());
+                self::assertSame($closeFault, $cursor->closeFailure);
             } else {
                 self::assertSame($fault, $error->getPrevious());
             }
