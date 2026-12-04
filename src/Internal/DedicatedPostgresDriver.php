@@ -43,6 +43,28 @@ final class DedicatedPostgresDriver extends PostgresDriver
         return $pdo;
     }
 
+    /** Initialize only an adapter-owned, native PostgreSQL transaction. */
+    public function initializeStoreTransaction(int $timeoutMilliseconds): void
+    {
+        if ($timeoutMilliseconds < 1 || $timeoutMilliseconds > 2147483647) {
+            throw new \InvalidArgumentException('Invalid PostgreSQL timeout.');
+        }
+        $pdo = $this->getPDO();
+        if (!$pdo instanceof \PDO || !$pdo->inTransaction() || $this->getTransactionLevel() !== 1) {
+            throw new StoreException('Dedicated PostgreSQL transaction is not active.');
+        }
+        // PDO::exec uses the simple protocol for this fixed, parameter-free
+        // batch. Only a validated integer is embedded. The local settings are
+        // all established before assigning an XID or acquiring any lock.
+        if ($pdo->exec("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE;
+            SET LOCAL search_path TO pg_catalog, pg_temp;
+            SET LOCAL row_security = off;
+            SET LOCAL statement_timeout = $timeoutMilliseconds;
+            SET LOCAL lock_timeout = $timeoutMilliseconds") === false) {
+            throw new StoreException('Cannot initialize dedicated PostgreSQL transaction.');
+        }
+    }
+
     /**
      * @param non-empty-string $query
      * @param iterable<array-key,mixed> $parameters

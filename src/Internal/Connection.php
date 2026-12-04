@@ -69,17 +69,21 @@ final class Connection
                 throw new StoreException('The driver did not confirm transaction start.');
             }
             $owned = true;
-            $this->execute('SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE');
-            // Install independent transaction-local settings in one round trip.
-            // Qualify set_config: the connection's prior search path is not yet trusted.
-            // The timeout cannot bound this setup statement itself; set it before
-            // assigning the transaction ID and inspecting the server.
-            $timeout = $this->timeoutMilliseconds . 'ms';
-            $this->execute("SELECT pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true),
-                pg_catalog.set_config('row_security', 'off', true),
-                pg_catalog.set_config('statement_timeout', :statement_timeout, true),
-                pg_catalog.set_config('lock_timeout', :lock_timeout, true)",
-                ['statement_timeout' => $timeout, 'lock_timeout' => $timeout]);
+            if ($this->driver instanceof DedicatedPostgresDriver) {
+                $this->driver->initializeStoreTransaction($this->timeoutMilliseconds);
+            } else {
+                $this->execute('SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE');
+                // Install independent transaction-local settings in one round trip.
+                // Qualify set_config: the connection's prior search path is not yet trusted.
+                // The timeout cannot bound this setup statement itself; set it before
+                // assigning the transaction ID and inspecting the server.
+                $timeout = $this->timeoutMilliseconds . 'ms';
+                $this->execute("SELECT pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true),
+                    pg_catalog.set_config('row_security', 'off', true),
+                    pg_catalog.set_config('statement_timeout', :statement_timeout, true),
+                    pg_catalog.set_config('lock_timeout', :lock_timeout, true)",
+                    ['statement_timeout' => $timeout, 'lock_timeout' => $timeout]);
+            }
             // Acquire the identity lock before any clock-row or storage-table
             // locks. A waiter for a hot key must not block unrelated maintenance
             // or clock advancement. Local statement/lock timeouts are in force.

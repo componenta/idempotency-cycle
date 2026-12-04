@@ -129,8 +129,10 @@ external operation simply because a lease expired.
 
 Transactions set local statement_timeout, lock_timeout, and synchronous_commit=on
 (preserving remote_apply). They use READ COMMITTED and a local safe search path.
-The search path, row-security and timeout settings share one transaction-local
-setup round trip; they are restored on commit and rollback.
+On dedicated connections, transaction isolation, search path, row security
+and timeout settings are initialized in one fixed, parameter-free PDO batch.
+Borrowed drivers use the existing two-statement setup. Both profiles restore
+the caller's session settings on commit and rollback.
 Timeouts are installed before assigning the transaction ID. The default timeout
 is 5000 ms; it does not cover transaction startup, the post-commit confirmation
 query or end-to-end network time. For a borrowed driver, configure a finite baseline PostgreSQL `statement_timeout`

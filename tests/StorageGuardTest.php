@@ -10,6 +10,7 @@ use Cycle\Database\Database;
 use Cycle\Database\DatabaseInterface;
 use Cycle\Database\Driver\DriverInterface;
 use Cycle\Database\StatementInterface;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 final class StorageGuardTest extends TestCase
@@ -174,9 +175,16 @@ final class StorageGuardTest extends TestCase
         }
     }
 
-    public function testAllSafetySettingsAreEffectiveInsideTransaction(): void
+    public static function connectionProfiles(): iterable
     {
-        $database = $this->fixture->connection();
+        yield 'borrowed' => [false];
+        yield 'dedicated' => [true];
+    }
+
+    #[DataProvider('connectionProfiles')]
+    public function testAllSafetySettingsAreEffectiveInsideTransaction(bool $dedicated): void
+    {
+        $database = $dedicated ? $this->fixture->dedicatedConnection() : $this->fixture->connection();
         $driver = $database->getDriver(DatabaseInterface::WRITE);
         $driver->execute("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
         $driver->execute("SET search_path = public, pg_catalog");
@@ -210,9 +218,10 @@ final class StorageGuardTest extends TestCase
         self::assertSame($before, $read());
     }
 
-    public function testBorrowedSessionSettingsAreRestoredAfterCommitAndRollback(): void
+    #[DataProvider('connectionProfiles')]
+    public function testSessionSettingsAreRestoredAfterCommitAndRollback(bool $dedicated): void
     {
-        $database = $this->fixture->connection();
+        $database = $dedicated ? $this->fixture->dedicatedConnection() : $this->fixture->connection();
         $driver = $database->getDriver(DatabaseInterface::WRITE);
         $driver->execute("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
         $driver->execute("SET search_path = public, pg_catalog");
