@@ -281,7 +281,10 @@ are blocked, and race owner completion against privileged recovery. They verify
 that waiting operations see the committed expiry and only one terminal result
 wins, without relying on wall-clock sleep for expiry. Fault tests
 terminate the actual PostgreSQL backend before or after a commit, and separately
-simulate a driver losing an acknowledgement. A separate TCP relay drops COMMIT before forwarding it or suppresses the response
+simulate a driver losing an acknowledgement. Another integration test applies a
+finite session `statement_timeout` after commit, delays the actual confirmation
+SQL and verifies that PostgreSQL cancellation quarantines the driver without
+releasing the durable claim. A separate TCP relay drops COMMIT before forwarding it or suppresses the response
 after the server reports COMMIT and idle ReadyForQuery. Independent connections
 verify the durable outcome. A pass-through test exercises the same relay without
 faults. The relay can target the second COMMIT to test the full Executor after

@@ -8,6 +8,7 @@ use Componenta\Idempotency\Cycle\PostgresStore;
 use Componenta\Idempotency\Cycle\Internal\TransactionFailure;
 use Cycle\Database\DatabaseInterface;
 use Cycle\Database\Driver\DriverInterface;
+use Cycle\Database\StatementInterface;
 use PHPUnit\Framework\TestCase;
 
 final class CommitSafetyTest extends TestCase
@@ -161,6 +162,52 @@ final class CommitSafetyTest extends TestCase
         self::assertInstanceOf(InProgress::class, $fresh->acquire($request, new Policy(60, 120)));
     }
 
+    public function testConfirmationStatementTimeoutNeverReleasesCommittedClaim(): void
+    {
+        $request = Request::fromPayload('faults', 'confirmation-timeout', 'body');
+        $committed = false;
+        $confirmationAttempted = false;
+        [$store, $database, $real] = $this->interceptCommit(
+            static function (DriverInterface $driver) use (&$committed): bool {
+                self::assertTrue($driver->commitTransaction());
+                $committed = true;
+                // The transaction-local timeout is gone. Simulate a finite
+                // session baseline supplied by the dedicated runtime role.
+                $driver->execute("SET statement_timeout = '100ms'");
+                return true;
+            },
+            query: static function (DriverInterface $driver, string $sql, array $parameters) use (&$confirmationAttempted): StatementInterface {
+                if (str_contains($sql, 'pg_catalog.pg_xact_status')) {
+                    $confirmationAttempted = true;
+                    // Real server cancellation, not a synthesized driver error.
+                    $sql .= ', pg_catalog.pg_sleep(1) AS delayed_confirmation';
+                }
+                return $driver->query($sql, $parameters);
+            },
+        );
+        $calls = 0;
+        try {
+            (new Executor($store, new Policy(60, 120)))->execute($request, static function () use (&$calls): string {
+                ++$calls;
+                return 'must not execute';
+            });
+            self::fail('Timed out confirmation incorrectly released the claim.');
+        } catch (TransactionFailure $error) {
+            self::assertStringContainsString('SQLSTATE 57014', $error->getPrevious()->getMessage());
+        }
+        self::assertTrue($committed);
+        self::assertTrue($confirmationAttempted);
+        self::assertSame(0, $calls);
+        self::assertFalse($real->isConnected());
+        self::assertSame(0, $real->getTransactionLevel());
+        $fresh = $this->fixture->store();
+        self::assertInstanceOf(InProgress::class, $fresh->inspect($request));
+        self::assertInstanceOf(InProgress::class, $fresh->acquire($request, new Policy(60, 120)));
+        $this->expectException(StoreException::class);
+        $this->expectExceptionMessage('Discard this physical write driver');
+        (new PostgresStore($database, $this->fixture->schema))->inspect($request);
+    }
+
     public function testUnconfirmedCommitDisconnectsTheStillOpenOwnedSession(): void
     {
         $request = Request::fromPayload('faults', 'open-commit', 'body');
@@ -265,6 +312,7 @@ final class CommitSafetyTest extends TestCase
 
     /** @param callable(DriverInterface):bool $commit
      * @param (callable(DriverInterface):bool)|null $rollback
+     * @param (callable(DriverInterface,string,array<string,mixed>):StatementInterface)|null $query
      * @return array{PostgresStore, DatabaseInterface, DriverInterface}
      */
     private function interceptCommit(
@@ -272,6 +320,7 @@ final class CommitSafetyTest extends TestCase
         ?callable $rollback = null,
         int $maxPayloadBytes = 16777216,
         bool $expectCommit = true,
+        ?callable $query = null,
     ): array {
         $real = $this->fixture->connection()->getDriver(DatabaseInterface::WRITE);
         $driver = $this->createMock(DriverInterface::class);
@@ -286,7 +335,9 @@ final class CommitSafetyTest extends TestCase
         }
         $driver->method('disconnect')->willReturnCallback($real->disconnect(...));
         $driver->method('isConnected')->willReturnCallback($real->isConnected(...));
-        $driver->method('query')->willReturnCallback($real->query(...));
+        $driver->method('query')->willReturnCallback($query === null
+            ? $real->query(...)
+            : static fn (string $sql, array $parameters = []): StatementInterface => $query($real, $sql, $parameters));
         $driver->method('execute')->willReturnCallback($real->execute(...));
         $driver->expects($expectCommit ? self::once() : self::never())->method('commitTransaction')
             ->willReturnCallback(static fn (): bool => $commit($real));
