@@ -105,10 +105,40 @@ final class StorageGuardTest extends TestCase
         self::assertSame('independent', $parallel->inspect($other)->payload);
     }
 
-    public function testSharedClockAdvanceRetriesOnlyAfterConfirmedRollback(): void
+    public function testClockAdvanceWhenSharedPredicateMissesUsesOneTransaction(): void
     {
         $clock = $this->fixture->table('idempotency_clock');
         self::assertSame(1, $this->fixture->driver()->execute("UPDATE $clock SET observed = 1"));
+        $real = $this->fixture->connection()->getDriver(DatabaseInterface::WRITE);
+        $driver = $this->createMock(DriverInterface::class);
+        $driver->method('getType')->willReturn('Postgres');
+        $driver->method('isReadonly')->willReturn(false);
+        $driver->method('getTransactionLevel')->willReturnCallback($real->getTransactionLevel(...));
+        $driver->expects(self::once())->method('beginTransaction')->willReturnCallback($real->beginTransaction(...));
+        $driver->expects(self::never())->method('rollbackTransaction');
+        $driver->expects(self::once())->method('commitTransaction')->willReturnCallback($real->commitTransaction(...));
+        $driver->method('execute')->willReturnCallback($real->execute(...));
+        $driver->method('query')->willReturnCallback($real->query(...));
+        $database = $this->createMock(DatabaseInterface::class);
+        $database->method('getDriver')->with(DatabaseInterface::WRITE)->willReturn($driver);
+        $request = Request::fromPayload('clock', 'single-advance', 'body');
+        $store = new PostgresStore($database, $this->fixture->schema);
+        $claim = $store->acquire($request, new Policy(60, 120));
+        self::assertInstanceOf(Claim::class, $claim);
+        self::assertInstanceOf(InProgress::class, $this->fixture->store()->inspect($request));
+        $statement = $this->fixture->driver()->query("SELECT observed FROM $clock");
+        try {
+            self::assertGreaterThan(1, (int) $statement->fetchColumn());
+        } finally {
+            $statement->close();
+        }
+    }
+
+    public function testSharedClockAdvanceRetriesOnlyAfterConfirmedRollback(): void
+    {
+        // Simulate the rare second-boundary crossing after a shared row lock.
+        // The real clock is pinned so the shared query definitely locks a row.
+        $this->fixture->advance(86400);
         $real = $this->fixture->connection()->getDriver(DatabaseInterface::WRITE);
         $driver = $this->createMock(DriverInterface::class);
         $driver->method('getType')->willReturn('Postgres');
@@ -120,7 +150,19 @@ final class StorageGuardTest extends TestCase
         $driver->expects(self::once())->method('disconnect')->willReturnCallback($real->disconnect(...));
         $driver->method('isConnected')->willReturnCallback($real->isConnected(...));
         $driver->method('execute')->willReturnCallback($real->execute(...));
-        $driver->method('query')->willReturnCallback($real->query(...));
+        $driver->method('query')->willReturnCallback(function (string $sql, array $parameters = []) use ($real): StatementInterface {
+            $statement = $real->query($sql, $parameters);
+            if (!str_contains($sql, 'FOR SHARE OF clock')) {
+                return $statement;
+            }
+            $row = $statement->fetch();
+            self::assertIsArray($row);
+            $row['instant'] = (int) $row['observed'] + 1;
+            $projection = $this->createStub(StatementInterface::class);
+            $projection->method('fetch')->willReturn($row);
+            $projection->method('close')->willReturnCallback($statement->close(...));
+            return $projection;
+        });
         $database = $this->createMock(DatabaseInterface::class);
         $database->method('getDriver')->with(DatabaseInterface::WRITE)->willReturn($driver);
         $store = new PostgresStore($database, $this->fixture->schema);

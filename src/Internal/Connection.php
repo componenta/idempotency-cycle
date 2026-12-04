@@ -343,8 +343,9 @@ final class Connection
         try {
             return $this->transaction(fn (): mixed => $operation($this->sharedNow()), $request);
         } catch (ClockAdvanceRequired) {
-            // No per-key state was accessed. The marker is returned only after
-            // confirmed rollback; a failed rollback is quarantined instead.
+            // The preliminary sample qualified for a shared lock, but time
+            // advanced before the authoritative sample. No record was accessed.
+            // Retry only after confirmed rollback, never upgrade in place.
             return $this->transaction(fn (): mixed => $operation($this->now()));
         }
     }
@@ -364,10 +365,23 @@ final class Connection
     {
         $this->guardTables();
         $table = $this->table('idempotency_clock');
-        $row = $this->one("WITH locked AS MATERIALIZED (
-            SELECT observed FROM ONLY $table WHERE singleton = true FOR SHARE
+        // The preliminary wall sample is used only to choose the lock mode.
+        // If the persisted clock is already behind, take no shared tuple lock.
+        // Under the store's monotonic clock invariant, an initially qualifying
+        // row cannot become non-qualifying while waiting for its lock.
+        $row = $this->one("WITH wall AS MATERIALIZED (
+            SELECT floor(extract(epoch FROM clock_timestamp()))::bigint AS sample
+        ), locked AS MATERIALIZED (
+            SELECT clock.observed FROM ONLY $table AS clock CROSS JOIN wall
+            WHERE clock.singleton = true AND clock.observed >= wall.sample FOR SHARE OF clock
         )
         SELECT observed, greatest(observed, floor(extract(epoch FROM clock_timestamp()))::bigint) AS instant FROM locked");
+        if ($row === null) {
+            // No shared tuple lock was acquired. The key lock and relation
+            // guards are already held, so advancement needs no second BEGIN.
+            // A missing clock row is rejected by exclusiveNow as well.
+            return $this->exclusiveNow();
+        }
         $observed = self::integer($row['observed'] ?? null);
         $now = self::integer($row['instant'] ?? null);
         if ($now < $observed) {
@@ -388,6 +402,12 @@ final class Connection
     public function now(): int
     {
         $this->guardTables();
+        return $this->exclusiveNow();
+    }
+
+    /** Storage relations have already been locked and validated. */
+    private function exclusiveNow(): int
+    {
         $table = $this->table('idempotency_clock');
         // Only after catalog validation may a statement mutate the clock.
         // Lock first, then sample the volatile time expression exactly once.

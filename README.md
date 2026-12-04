@@ -99,9 +99,11 @@ in production. Cycle table prefixes are deliberately not applied.
   a shared clock-row lock. A waiter for a busy identity holds neither storage
   relation locks nor the clock row. All operations on the same identity serialize. Advisory hash
   collisions can only cause extra contention, not identity aliasing.
-  If physical time has advanced, the shared transaction rolls back without
-  accessing a record, then retries once through the exclusive clock path.
-  An unconfirmed rollback is never retried. Clock advancement, discovery and
+  A preliminary clock sample selects a shared lock only if the stored
+  high-water mark is current. Otherwise no shared tuple lock is taken and
+  the clock advances exclusively in the same transaction. If time advances
+  after the shared row is locked, roll back without accessing a record and
+  retry once through the exclusive path. An unconfirmed rollback is never retried. Clock advancement, discovery and
   pruning use exclusive clock locks; all key operations hold their locks until
   commit. Older exclusive-only adapter versions serialize against the shared
   mode without a schema migration. When upgrading from a shared-clock-first
