@@ -307,14 +307,25 @@ final class Connection
         if (self::integer($relations['total'] ?? null) !== 2) {
             throw new StoreException('Idempotency requires two permanent, logged PostgreSQL tables without inheritance, triggers or rewrite rules, row-level security or policies, and with the required immediate primary keys.');
         }
-        // The volatile clock expression is evaluated on the row delivered by the locked CTE,
-        // not before waiting for its lock. Keep the existing tuple if time has not advanced.
+        // Only after catalog validation may a statement mutate the clock.
+        // Lock first, then sample the volatile time expression exactly once.
+        // A data-modifying CTE removes a round trip when the clock advances;
+        // it does not rewrite the tuple in an unchanged second.
         $row = $this->one("WITH locked AS MATERIALIZED (
             SELECT observed FROM ONLY $table WHERE singleton = true FOR UPDATE
-        ) SELECT observed, greatest(observed, floor(extract(epoch FROM clock_timestamp()))::bigint) AS instant FROM locked");
+        ), sampled AS MATERIALIZED (
+            SELECT observed, greatest(observed, floor(extract(epoch FROM clock_timestamp()))::bigint) AS instant
+            FROM locked
+        ), advanced AS (
+            UPDATE ONLY $table AS clock SET observed = sampled.instant
+            FROM sampled WHERE clock.singleton = true AND sampled.instant > sampled.observed
+            RETURNING clock.observed
+        )
+        SELECT observed, instant, (SELECT count(*) FROM advanced) AS updated FROM sampled");
         $observed = self::integer($row['observed'] ?? null);
         $now = self::integer($row['instant'] ?? null);
-        if ($now > $observed && $this->execute("UPDATE ONLY $table SET observed = :now WHERE singleton = true", ['now' => $now]) !== 1) {
+        $updated = self::integer($row['updated'] ?? null);
+        if ($now < $observed || $updated !== ($now > $observed ? 1 : 0)) {
             throw new StoreException('Cannot persist the idempotency clock.');
         }
         return $now;

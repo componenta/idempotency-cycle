@@ -256,7 +256,9 @@ its cache configuration. Setting an appropriate server-side
 `idle_in_transaction_session_timeout` is recommended as a fallback for
 unreachable or abandoned sessions. The logical clock is locked on every
 operation, but its stored value is
-updated only when the observed second advances. An owned renewal with an
+updated only when the observed second advances. Sampling and conditional
+persistence use a single statement after the schema guard; the row remains
+locked until commit, including on an unchanged second. An owned renewal with an
 unchanged deadline and a repeated explicit Unknown transition do not rewrite
 the record; both still lock the clock and confirm the transaction commit.
 Mutating SQL statements also
