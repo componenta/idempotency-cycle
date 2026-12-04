@@ -7,7 +7,6 @@ use Componenta\Idempotency\StoreException;
 use Cycle\Database\DatabaseInterface;
 use Cycle\Database\Driver\DriverInterface;
 use Cycle\Database\Exception\DBALException;
-use Cycle\Database\StatementInterface;
 
 /** @internal */
 final class Connection
@@ -228,7 +227,7 @@ final class Connection
             $row = $statement->fetch();
             $result = $row === false ? null : self::associativeRow($row);
         } catch (\Throwable $failure) {
-            self::closeAfterReadFailure($statement, $failure);
+            self::closeAfterReadFailure($statement->close(...), $failure);
         }
         $statement->close();
         return $result;
@@ -247,18 +246,19 @@ final class Connection
                 $rows[] = self::associativeRow($row);
             }
         } catch (\Throwable $failure) {
-            self::closeAfterReadFailure($statement, $failure);
+            self::closeAfterReadFailure($statement->close(...), $failure);
         }
         $statement->close();
         return $rows;
     }
 
+    /** @param \Closure(): void $close */
     private static function closeAfterReadFailure(
-        #[\SensitiveParameter] StatementInterface $statement,
+        #[\SensitiveParameter] \Closure $close,
         #[\SensitiveParameter] \Throwable $failure,
     ): never {
         try {
-            $statement->close();
+            $close();
         } catch (\Throwable $closeFailure) {
             throw new CursorFailure(self::safeFailure($failure), self::safeFailure($closeFailure));
         }
