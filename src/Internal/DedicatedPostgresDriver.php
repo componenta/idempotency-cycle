@@ -5,7 +5,6 @@ namespace Componenta\Idempotency\Cycle\Internal;
 
 use Componenta\Idempotency\StoreException;
 use Cycle\Database\Config\PostgresDriverConfig;
-use Cycle\Database\Driver\PDOInterface;
 use Cycle\Database\Driver\Postgres\PostgresDriver;
 use Cycle\Database\StatementInterface;
 
@@ -26,9 +25,14 @@ final class DedicatedPostgresDriver extends PostgresDriver
         return $driver;
     }
 
-    protected function createPDO(): \PDO|PDOInterface
+    protected function createPDO(): \PDO
     {
         $pdo = parent::createPDO();
+        // The driver-specific flag is not part of Cycle's generic PDO option
+        // contract. Apply it on the actual native connection instead.
+        if (!$pdo instanceof \PDO || !$pdo->setAttribute(\Pdo\Pgsql::ATTR_DISABLE_PREPARES, true)) {
+            throw new StoreException('Cannot initialize native PostgreSQL parameter execution.');
+        }
         // Install a finite session baseline, also effective outside the store's
         // SET LOCAL transaction settings (including commit confirmation).
         if ($pdo->exec('SET statement_timeout = ' . $this->statementTimeoutMilliseconds) === false

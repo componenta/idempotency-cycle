@@ -44,7 +44,6 @@ final class ConnectionConfigurationTest extends TestCase
         $options = $config->connection->getOptions();
         self::assertSame(\PDO::ERRMODE_EXCEPTION, $options[\PDO::ATTR_ERRMODE]);
         self::assertFalse($options[\PDO::ATTR_EMULATE_PREPARES]);
-        self::assertTrue($options[\Pdo\Pgsql::ATTR_DISABLE_PREPARES]);
         self::assertFalse($options[\PDO::ATTR_PERSISTENT]);
         self::assertSame(5, $options[\PDO::ATTR_TIMEOUT]);
     }

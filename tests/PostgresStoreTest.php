@@ -133,6 +133,9 @@ final class PostgresStoreTest extends TestCase
             };
             self::assertSame('150ms', $read('SHOW statement_timeout'));
             self::assertSame('10s', $read('SHOW idle_in_transaction_session_timeout'));
+            // Even the query currently executing must not create a named
+            // server-side prepared statement on the uncached connection.
+            self::assertSame(0, (int) $read('SELECT count(*) FROM pg_catalog.pg_prepared_statements'));
             $store = new PostgresStore($database, $this->fixture->schema);
             $request = Request::fromPayload('timeouts', 'baseline', 'input');
             self::assertInstanceOf(Claim::class, $store->acquire($request, new Policy(60, 120)));

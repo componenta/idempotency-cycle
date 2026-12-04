@@ -8,7 +8,7 @@ use Componenta\Idempotency\Request;
 /** @internal Shared by the actual query and its correctness-checked EXPLAIN workload. */
 final class UnknownDiscoveryQuery
 {
-    /** @param non-empty-string $table Trusted, quoted physical table identifier.
+    /** @param string $table Trusted, quoted physical table identifier.
      * @return array{sql:non-empty-string,parameters:array<string,int|string>}
      */
     public static function build(string $table, int $now, int $limit, ?Request $after): array
