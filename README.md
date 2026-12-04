@@ -55,6 +55,9 @@ in production. Cycle table prefixes are deliberately not applied.
   An expired lease still blocks other executions; an expired terminal retention
   permits key reuse. Include transaction delays and the full retry horizon in
   the retention policy; do not assume a minimum remaining TTL after a successful call.
+  A fresh acquisition rejects lease or retention durations that would overflow
+  when added to its clock sample. Settlement checks the actual deadline again;
+  retained results and blocked attempts ignore the newly supplied policy.
 - The clock row also provides a simple, global serialization point per schema.
   Transactions are short; application callbacks run outside them. This is a
   correctness-first implementation, not a high-throughput partitioned store.

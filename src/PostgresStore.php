@@ -41,8 +41,10 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
                     return $status;
                 }
             }
-            $claim = new Claim(new Attempt($request, bin2hex(random_bytes(16))), bin2hex(random_bytes(32)));
             $deadline = self::deadline($now, $policy->leaseSeconds);
+            // Validate settlement feasibility before creating a new attempt.
+            self::deadline($now, $policy->retentionSeconds);
+            $claim = new Claim(new Attempt($request, bin2hex(random_bytes(16))), bin2hex(random_bytes(32)));
             $parameters = self::identity($request) + [
                 'fingerprint' => $request->fingerprint, 'attempt' => $claim->attempt->id,
                 'token_hash' => hash('sha256', $claim->token()), 'deadline' => $deadline,

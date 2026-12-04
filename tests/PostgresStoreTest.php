@@ -364,6 +364,64 @@ final class PostgresStoreTest extends TestCase
         self::assertInstanceOf(Claim::class, $store->acquire($request, $this->policy));
     }
 
+    public function testUnrepresentableRetentionRejectsNewAttemptsWithoutAffectingRetainedResults(): void
+    {
+        $this->fixture->advance(86400);
+        $store = $this->fixture->store();
+        $request = Request::fromPayload('scope', 'retention-overflow', 'body');
+        $conflict = Request::fromPayload('scope', 'retention-overflow', 'different');
+        $bad = new Policy(10, PHP_INT_MAX);
+        $good = new Policy(10, 10);
+        $calls = 0;
+        $executor = new Executor($store, $bad);
+        try {
+            $executor->execute($request, static function () use (&$calls): string {
+                ++$calls;
+                return 'effect';
+            });
+            self::fail('Unrepresentable retention was accepted.');
+        } catch (StoreException $e) {
+            self::assertStringContainsString('Timestamp overflow', $e->getMessage());
+        }
+        self::assertSame(0, $calls);
+        self::assertNull($store->inspect($request));
+        $claim = $store->acquire($request, $good);
+        self::assertInstanceOf(Claim::class, $claim);
+        self::assertInstanceOf(InProgress::class, $store->acquire($request, $bad));
+        self::assertSame(Conflict::FingerprintMismatch, $store->acquire($conflict, $bad));
+        self::assertTrue($store->markUnknown($claim));
+        $unknown = $store->acquire($request, $bad);
+        self::assertInstanceOf(Unknown::class, $unknown);
+        self::assertEquals($claim->attempt, $unknown->attempt);
+        self::assertTrue($store->resolveRetryable($claim->attempt));
+        $retryable = $store->inspect($request);
+        self::assertInstanceOf(Retryable::class, $retryable);
+        try {
+            $store->acquire($request, $bad);
+            self::fail('Unrepresentable retry policy was accepted.');
+        } catch (StoreException $e) {
+            self::assertStringContainsString('Timestamp overflow', $e->getMessage());
+        }
+        self::assertEquals($retryable, $store->inspect($request));
+        $next = $store->acquire($request, $good);
+        self::assertInstanceOf(Claim::class, $next);
+        self::assertNotSame($claim->attempt->id, $next->attempt->id);
+        self::assertFalse($store->complete($claim, 'stale'));
+        self::assertTrue($store->complete($next, 'saved'));
+        $completed = $store->acquire($request, $bad);
+        self::assertInstanceOf(Completed::class, $completed);
+        self::assertSame('saved', $completed->payload);
+        $this->fixture->advance(10);
+        try {
+            $store->acquire($conflict, $bad);
+            self::fail('Unrepresentable replacement policy was accepted.');
+        } catch (StoreException $e) {
+            self::assertStringContainsString('Timestamp overflow', $e->getMessage());
+        }
+        self::assertNull($store->inspect($request));
+        self::assertInstanceOf(Claim::class, $store->acquire($conflict, $good));
+    }
+
     public function testExactLeaseAndRetentionBoundariesUnderFrozenDatabaseClock(): void
     {
         $this->fixture->advance(86400);
@@ -397,7 +455,7 @@ final class PostgresStoreTest extends TestCase
         $this->fixture->driver()->execute("UPDATE $clock SET observed = :instant", ['instant' => PHP_INT_MAX - 100]);
         $store = $this->fixture->store();
         $request = Request::fromPayload('scope', 'mutation-overflow', 'body');
-        $claim = $store->acquire($request, new Policy(80, 120));
+        $claim = $store->acquire($request, new Policy(80, 100));
         self::assertInstanceOf(Claim::class, $claim);
         $this->fixture->advance(30);
         $before = $store->inspect($request);

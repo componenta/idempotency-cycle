@@ -32,7 +32,7 @@ jobs:
           --health-timeout 5s
           --health-retries 12
     env:
-      IDEMPOTENCY_CORE_SHA: 1efa42f4b6eb38ec4346c0ab9c03791d9efdbc4b
+      IDEMPOTENCY_CORE_SHA: 9885f7d8bba1bbc29b97a8f5e7f21b57a90db085
       IDEMPOTENCY_TEST_DSN: 'pgsql:host=127.0.0.1;port=5432;dbname=idempotency_test;connect_timeout=3'
       IDEMPOTENCY_TEST_USER: idempotency_test
       IDEMPOTENCY_TEST_PASSWORD: test
@@ -202,7 +202,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: componenta/idempotency
-          ref: 1efa42f4b6eb38ec4346c0ab9c03791d9efdbc4b
+          ref: 9885f7d8bba1bbc29b97a8f5e7f21b57a90db085
           path: idempotency-core
           persist-credentials: false
       - uses: shivammathur/setup-php@v2
