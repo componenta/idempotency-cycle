@@ -7,6 +7,7 @@ use Componenta\Idempotency\StoreException;
 use Cycle\Database\DatabaseInterface;
 use Cycle\Database\Driver\DriverInterface;
 use Cycle\Database\Exception\DBALException;
+use Cycle\Database\Injection\ParameterInterface;
 
 /** @internal */
 final class Connection
@@ -265,8 +266,14 @@ final class Connection
         throw $failure;
     }
 
+    /** The dedicated factory guarantees native PDO prepares for bytea binding. */
+    public function supportsNativePayload(): bool
+    {
+        return $this->driver instanceof DedicatedPostgresDriver;
+    }
+
     /** @param non-empty-string $sql
-     * @param array<string, int|string|null> $parameters */
+     * @param array<string, int|string|null|ParameterInterface> $parameters */
     public function execute(string $sql, #[\SensitiveParameter] array $parameters = []): int
     {
         return $this->driver->execute($sql, $parameters);

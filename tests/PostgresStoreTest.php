@@ -65,6 +65,55 @@ final class PostgresStoreTest extends TestCase
         }
     }
 
+    public function testNativeBinaryWritesInteroperateWithBorrowedDriversForEveryByteAndEmptyResult(): void
+    {
+        $dsn = (string) getenv('IDEMPOTENCY_TEST_DSN');
+        $user = (string) (getenv('IDEMPOTENCY_TEST_USER') ?: 'idempotency_test');
+        $password = getenv('IDEMPOTENCY_TEST_PASSWORD');
+        $database = DedicatedDatabaseFactory::create($dsn, $user, $password === false ? null : $password);
+        $driver = $database->getDriver(DatabaseInterface::WRITE);
+        try {
+            $native = new PostgresStore($database, $this->fixture->schema, maxPayloadBytes: 131072);
+            $borrowed = $this->fixture->store();
+            $policy = new Policy(60, 120);
+            $allBytes = implode('', array_map(chr(...), range(0, 255)));
+            foreach (['', "0", "\\'\"\0\xff", $allBytes, str_repeat($allBytes, 512)] as $i => $payload) {
+                $request = Request::fromPayload('native', (string) $i, 'body');
+                $claim = $native->acquire($request, $policy);
+                self::assertInstanceOf(Claim::class, $claim);
+                if ($i % 2 === 0) {
+                    self::assertTrue($native->complete($claim, $payload));
+                } else {
+                    self::assertTrue($native->markUnknown($claim));
+                    self::assertTrue($native->resolveCompleted($claim->attempt, $payload));
+                }
+                $replay = $borrowed->acquire($request, $policy);
+                self::assertInstanceOf(Completed::class, $replay);
+                self::assertSame($payload, $replay->payload);
+                $reverse = Request::fromPayload('borrowed', (string) $i, 'body');
+                $old = $borrowed->acquire($reverse, $policy);
+                self::assertInstanceOf(Claim::class, $old);
+                self::assertTrue($borrowed->complete($old, $payload));
+                $replay = $native->acquire($reverse, $policy);
+                self::assertInstanceOf(Completed::class, $replay);
+                self::assertSame($payload, $replay->payload);
+            }
+            $request = Request::fromPayload('native', 'too-large', 'body');
+            $claim = $native->acquire($request, $policy);
+            self::assertInstanceOf(Claim::class, $claim);
+            try {
+                $native->complete($claim, str_repeat('x', 131073));
+                self::fail('Oversized binary parameter was accepted.');
+            } catch (StoreException $error) {
+                self::assertStringContainsString('payload limit', $error->getMessage());
+            }
+            self::assertInstanceOf(InProgress::class, $borrowed->inspect($request));
+            self::assertTrue($native->complete($claim, ''));
+        } finally {
+            $driver->disconnect();
+        }
+    }
+
     public function testDedicatedSessionHasFiniteTimeoutsOutsideStoreTransactions(): void
     {
         $dsn = (string) getenv('IDEMPOTENCY_TEST_DSN');

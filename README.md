@@ -126,8 +126,12 @@ to trusted callers. Authentication and authorization must precede replay.
 The constructor's maxPayloadBytes bounds each newly stored result (default
 16 MiB, configurable from 0 to 64 MiB). Oversized results fail without settlement.
 This is a logical per-result write limit, not a PHP memory limit or total
-storage quota. PostgreSQL base64 transfer and PHP/driver allocations can
-require several times the result size in process memory. A lower configured
+storage quota. The dedicated factory uses native binary PDO bytea parameters
+for writes, avoiding the base64 encoding copy and its wire expansion. Borrowed
+drivers retain the portable base64 write path. Both paths replay exact bytes
+through PostgreSQL base64 output (which is more compact than text hex bytea).
+PHP/driver allocations can still require several times the result size in
+process memory. A lower configured
 write limit does not restrict replay of previously stored larger results.
 Size the PHP memory budget for the largest retained result plus application
 overhead; memory exhaustion is not a recoverable StoreException. For example,

@@ -6,6 +6,7 @@ namespace Componenta\Idempotency\Cycle;
 use Componenta\Idempotency\{Attempt, Claim, Completed, Conflict, InProgress, Policy, PrunableStoreInterface, RecoveryStoreInterface, Request, RetentionDeadline, Retryable, StoreException, StoreInterface, Unknown, UnknownAttemptProviderInterface};
 use Componenta\Idempotency\Cycle\Internal\{Connection, Record};
 use Cycle\Database\DatabaseInterface;
+use Cycle\Database\Injection\Parameter;
 
 final class PostgresStore implements StoreInterface, RecoveryStoreInterface, PrunableStoreInterface, UnknownAttemptProviderInterface
 {
@@ -192,12 +193,14 @@ final class PostgresStore implements StoreInterface, RecoveryStoreInterface, Pru
             throw new StoreException('Result exceeds the configured payload limit.');
         }
         $deadline = RetentionDeadline::calculate($now, $record->retentionSeconds);
-        $payloadExpression = $payload === null ? 'NULL' : "decode(:payload, 'base64')";
+        $native = $this->connection->supportsNativePayload();
+        $payloadExpression = $payload === null ? 'NULL'
+            : ($native ? 'CAST(:payload AS bytea)' : "decode(:payload, 'base64')");
         $parameters = self::identity($record->attempt->request) + self::expected($record) + [
             'state' => $payload === null ? 'retryable' : 'completed', 'deadline' => $deadline,
         ];
         if ($payload !== null) {
-            $parameters['payload'] = base64_encode($payload);
+            $parameters['payload'] = $native ? new Parameter($payload, \PDO::PARAM_LOB) : base64_encode($payload);
         }
         $changed = $this->connection->execute("UPDATE ONLY $this->table SET state = :state, deadline = :deadline,
             token_hash = NULL, payload = $payloadExpression
