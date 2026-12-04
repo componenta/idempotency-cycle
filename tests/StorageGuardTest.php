@@ -185,6 +185,70 @@ final class StorageGuardTest extends TestCase
         }
     }
 
+    public function testSharedClockAdvanceRetriesOnceAndOnlyAfterARealRollback(): void
+    {
+        $this->fixture->advance(86400);
+        $real = $this->fixture->connection()->getDriver(DatabaseInterface::WRITE);
+        $driver = $this->createMock(DriverInterface::class);
+        $driver->method('getType')->willReturn('Postgres');
+        $driver->method('isReadonly')->willReturn(false);
+        $driver->method('getTransactionLevel')->willReturnCallback($real->getTransactionLevel(...));
+        $driver->expects(self::exactly(2))->method('beginTransaction')->willReturnCallback($real->beginTransaction(...));
+        $rolledBack = false;
+        $driver->expects(self::once())->method('rollbackTransaction')->willReturnCallback(static function () use ($real, &$rolledBack): bool {
+            self::assertSame(1, $real->getTransactionLevel());
+            $rolledBack = $real->rollbackTransaction();
+            self::assertTrue($rolledBack);
+            self::assertSame(0, $real->getTransactionLevel());
+            return $rolledBack;
+        });
+        $driver->expects(self::once())->method('commitTransaction')->willReturnCallback(static function () use ($real, &$rolledBack): bool {
+            self::assertTrue($rolledBack);
+            return $real->commitTransaction();
+        });
+        $driver->expects(self::never())->method('disconnect');
+        $driver->method('execute')->willReturnCallback($real->execute(...));
+        $injections = 0;
+        $exclusiveSamples = 0;
+        $driver->method('query')->willReturnCallback(function (string $sql, array $parameters = []) use ($real, &$injections, &$exclusiveSamples, &$rolledBack): StatementInterface {
+            $statement = $real->query($sql, $parameters);
+            if (str_contains($sql, 'SELECT observed FROM ONLY') && str_contains($sql, 'FOR UPDATE')) {
+                self::assertTrue($rolledBack);
+                ++$exclusiveSamples;
+            }
+            if (!str_contains($sql, 'FOR SHARE OF clock')) {
+                return $statement;
+            }
+            ++$injections;
+            self::assertFalse($rolledBack);
+            try {
+                $row = $statement->fetch();
+                self::assertIsArray($row);
+                // The time sample crossed a second after obtaining the shared
+                // lock. Exercise the real rollback, not a mock of its result.
+                $row['instant'] = (int) $row['observed'] + 1;
+            } finally {
+                $statement->close();
+            }
+            unset($statement);
+            $projection = $this->createStub(StatementInterface::class);
+            $projection->method('fetch')->willReturn($row);
+            return $projection;
+        });
+        $database = $this->createMock(DatabaseInterface::class);
+        $database->method('getDriver')->with(DatabaseInterface::WRITE)->willReturn($driver);
+        $store = new PostgresStore($database, $this->fixture->schema);
+        $request = Request::fromPayload('clock', 'confirmed-fallback', 'body');
+        $claim = $store->acquire($request, new Policy(60, 120));
+        self::assertInstanceOf(Claim::class, $claim);
+        self::assertSame(1, $injections);
+        self::assertSame(1, $exclusiveSamples);
+        $fresh = $this->fixture->store();
+        self::assertInstanceOf(InProgress::class, $fresh->inspect($request));
+        self::assertTrue($fresh->complete($claim, 'verified'));
+        self::assertSame('verified', $fresh->inspect($request)->payload);
+    }
+
     public function testSharedClockAdvanceRetriesOnlyAfterConfirmedRollback(): void
     {
         // Simulate the rare second-boundary crossing after a shared row lock.
