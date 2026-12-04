@@ -45,7 +45,7 @@ final class Connection
      * @param callable(): T $operation
      * @return T
      */
-    public function transaction(#[\SensitiveParameter] callable $operation, ?Request $lockKey = null): mixed
+    public function transaction(#[\SensitiveParameter] callable $operation, #[\SensitiveParameter] ?Request $lockKey = null): mixed
     {
         $unusable = self::$unusableDrivers ??= self::newDriverMap();
         $active = self::$activeDrivers ??= self::newDriverMap();
@@ -334,7 +334,7 @@ final class Connection
      * @param \Closure(int): T $operation
      * @return T
      */
-    public function keyTransaction(Request $request, #[\SensitiveParameter] \Closure $operation): mixed
+    public function keyTransaction(#[\SensitiveParameter] Request $request, #[\SensitiveParameter] \Closure $operation): mixed
     {
         try {
             return $this->transaction(fn (): mixed => $operation($this->sharedNow()), $request);
@@ -345,7 +345,7 @@ final class Connection
         }
     }
 
-    private function lockIdentity(Request $request): string
+    private function lockIdentity(#[\SensitiveParameter] Request $request): string
     {
         // Keep the existing ASCII namespace and framing. A hash collision only
         // serializes unrelated keys; it never replaces the exact bytea identity.
