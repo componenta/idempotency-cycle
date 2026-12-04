@@ -206,12 +206,20 @@ final class StorageGuardTest extends TestCase
             if (!str_contains($sql, 'FOR SHARE OF clock')) {
                 return $statement;
             }
-            $row = $statement->fetch();
-            self::assertIsArray($row);
-            $row['instant'] = (int) $row['observed'] + 1;
+            try {
+                $row = $statement->fetch();
+                self::assertIsArray($row);
+                $row['instant'] = (int) $row['observed'] + 1;
+            } finally {
+                $statement->close();
+            }
+            // Never retain the real PDOStatement in a PHPUnit callback. It
+            // owns a reference to its PDO connection even after closeCursor().
+            // Keeping it alive would defeat disconnect() in the rollback fault
+            // below and retain the transaction and its locks until test teardown.
+            unset($statement);
             $projection = $this->createStub(StatementInterface::class);
             $projection->method('fetch')->willReturn($row);
-            $projection->method('close')->willReturnCallback($statement->close(...));
             return $projection;
         });
         $database = $this->createMock(DatabaseInterface::class);

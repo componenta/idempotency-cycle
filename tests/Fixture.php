@@ -22,7 +22,13 @@ final class Fixture
     {
         $this->schema = 'idempotency_test_' . bin2hex(random_bytes(8));
         $this->admin = self::database('public');
-        $this->admin->getDriver(DatabaseInterface::WRITE)->execute('CREATE SCHEMA "' . $this->schema . '"');
+        $admin = $this->admin->getDriver(DatabaseInterface::WRITE);
+        // Keep setup, inspection and teardown bounded even when a fault-injected
+        // connection unexpectedly retains a transaction. Report a lock failure
+        // instead of letting DROP SCHEMA wait until the entire CI job is killed.
+        $admin->execute("SET statement_timeout = '30s'");
+        $admin->execute("SET lock_timeout = '5s'");
+        $admin->execute('CREATE SCHEMA "' . $this->schema . '"');
         try {
             Schema::install($this->admin, $this->schema);
         } catch (\Throwable $e) {
