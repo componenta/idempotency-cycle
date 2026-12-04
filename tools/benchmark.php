@@ -116,7 +116,7 @@ function measureFailedPayload(): array
 }
 
 /** @return array<string,mixed> */
-function measureSparseDiscovery(): array
+function measureDiscovery(bool $dense = false): array
 {
     $fixture = new Fixture();
     try {
@@ -126,12 +126,13 @@ function measureSparseDiscovery(): array
         $driver = $fixture->driver();
         // Test-only bulk fixture: avoid timing thousands of setup acquisitions.
         // Synthetic credentials never leave this disposable schema.
+        $delta = $dense ? -1 : 86400;
         $count = $driver->execute("INSERT INTO $table
             (scope, operation_key, fingerprint, attempt, token_hash, state, deadline, lease_seconds, retention_seconds, payload)
             SELECT convert_to('sparse-active', 'UTF8'), convert_to(lpad(i::text, 8, '0'), 'UTF8'),
                 repeat('a', 64), lpad(to_hex(i), 32, '0'), repeat('b', 64), 'active',
-                (SELECT observed + 86400 FROM $clock), 86400, 120, NULL
-            FROM generate_series(1, 20000) AS series(i)");
+                (SELECT observed + CAST(:delta AS bigint) FROM $clock), 86400, 120, NULL
+            FROM generate_series(1, 20000) AS series(i)", ['delta' => $delta]);
         if ($count !== 20000) {
             throw new RuntimeException('Sparse fixture did not insert every active row.');
         }
@@ -152,7 +153,26 @@ function measureSparseDiscovery(): array
             throw new RuntimeException('Sparse first page is incorrect.');
         }
         $second = $store->findUnknown(7, $first[6]->request);
-        if (array_map(static fn ($attempt): string => $attempt->id, [...$first, ...$second]) !== $expected) {
+        $ids = static fn (array $page): array => array_map(static fn ($attempt): string => $attempt->id, $page);
+        if ($dense) {
+            $activeIds = array_map(static fn (int $i): string => str_pad(dechex($i), 32, '0', STR_PAD_LEFT), range(1, 14));
+            if ($ids([...$first, ...$second]) !== $activeIds) {
+                throw new RuntimeException('Dense discovery omitted or reordered expired active attempts.');
+            }
+            $cursor = Request::fromPayload('sparse-active', '00019997', 'ignored cursor fingerprint');
+            $boundary = $store->findUnknown(7, $cursor);
+            $expectedBoundary = [
+                ...array_map(static fn (int $i): string => str_pad(dechex($i), 32, '0', STR_PAD_LEFT), range(19998, 20000)),
+                ...array_slice($expected, 0, 4),
+            ];
+            if ($ids($boundary) !== $expectedBoundary || count($boundary) !== 7) {
+                throw new RuntimeException('Dense pagination did not merge both unresolved states.');
+            }
+            $tail = $store->findUnknown(100, $boundary[6]->request);
+            if ($ids($tail) !== array_slice($expected, 4)) {
+                throw new RuntimeException('Dense pagination omitted the explicit Unknown tail.');
+            }
+        } elseif ($ids([...$first, ...$second]) !== $expected) {
             throw new RuntimeException('Sparse discovery omitted or reordered attempts.');
         }
         $elapsed = (hrtime(true) - $started) / 1e6;
@@ -175,8 +195,56 @@ function measureSparseDiscovery(): array
         $previous = $explain("SELECT encode(scope, 'hex') AS scope_hex, encode(operation_key, 'hex') AS key_hex, fingerprint, attempt
             FROM ONLY $table WHERE state IN ('active', 'unknown') AND (state = 'unknown' OR deadline <= :now)
             ORDER BY scope, operation_key LIMIT 100", ['now' => $now]);
-        return ['active' => $count, 'unknown' => count($expected), 'discovery_ms' => $elapsed,
+        return ['active' => $count, 'expired_active' => $dense ? $count : 0, 'unknown' => count($expected), 'discovery_ms' => $elapsed,
             'explain' => $plan, 'previous_query_explain' => $previous];
+    } finally {
+        $fixture->close();
+    }
+}
+
+/** Measure index storage and write amplification on equivalent disposable schemas. */
+function measureIndexMaintenance(bool $split): array
+{
+    $fixture = new Fixture();
+    try {
+        $driver = $fixture->driver();
+        $table = $fixture->table();
+        $schema = $fixture->schema;
+        if (!$split) {
+            $driver->execute('DROP INDEX "' . $schema . '"."idempotency_unknown_identity"');
+            $driver->execute('DROP INDEX "' . $schema . '"."idempotency_active_deadline"');
+        }
+        $start = hrtime(true);
+        $inserted = $driver->execute("INSERT INTO $table
+            (scope, operation_key, fingerprint, attempt, token_hash, state, deadline, lease_seconds, retention_seconds, payload)
+            SELECT convert_to('index-cost', 'UTF8'), convert_to(lpad(i::text, 8, '0'), 'UTF8'),
+                repeat('a', 64), lpad(to_hex(i), 32, '0'), repeat('b', 64), 'active', 100, 60, 120, NULL
+            FROM generate_series(1, 20000) AS series(i)");
+        $insertMs = (hrtime(true) - $start) / 1e6;
+        $start = hrtime(true);
+        $unknown = $driver->execute("UPDATE $table SET state = 'unknown'
+            WHERE operation_key <= convert_to('00010000', 'UTF8')");
+        $settled = $driver->execute("UPDATE $table SET state = 'completed', token_hash = NULL,
+            payload = decode('00ff', 'hex'), deadline = 220
+            WHERE state = 'unknown'");
+        $transitionMs = (hrtime(true) - $start) / 1e6;
+        if ($inserted !== 20000 || $unknown !== 10000 || $settled !== 10000) {
+            throw new RuntimeException('Index maintenance workload did not perform the expected transitions.');
+        }
+        $statement = $driver->query("SELECT c.relname AS name, pg_catalog.pg_relation_size(c.oid) AS bytes
+            FROM pg_catalog.pg_index AS i JOIN pg_catalog.pg_class AS c ON c.oid = i.indexrelid
+            WHERE i.indrelid = CAST(:table AS regclass) ORDER BY c.relname", ['table' => $table]);
+        try {
+            $sizes = [];
+            foreach ($statement->fetchAll() as $row) {
+                $sizes[$row['name']] = (int) $row['bytes'];
+            }
+        } finally {
+            $statement->close();
+        }
+        return ['split_indexes' => $split, 'inserted' => $inserted, 'transitions' => $unknown + $settled,
+            'insert_ms' => $insertMs, 'transition_ms' => $transitionMs,
+            'index_bytes' => array_sum($sizes), 'indexes' => $sizes];
     } finally {
         $fixture->close();
     }
@@ -244,7 +312,9 @@ try {
         'maximum_payload' => $maximum,
         'large_payload_failure' => measureFailedPayload(),
         'borrowed_profile' => measureBorrowedProfile(),
-        'sparse_discovery' => measureSparseDiscovery(),
+        'sparse_discovery' => measureDiscovery(),
+        'dense_discovery' => measureDiscovery(true),
+        'index_maintenance' => ['original' => measureIndexMaintenance(false), 'split' => measureIndexMaintenance(true)],
         'maintenance' => ['discovered' => 120, 'discovery_ms' => $discoveryMs,
             'pruned' => array_sum($removed), 'cleanup_ms' => $cleanupMs],
     ], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR), PHP_EOL;

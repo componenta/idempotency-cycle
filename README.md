@@ -261,9 +261,13 @@ and oversized result rejection, paginated discovery of 120 unresolved attempts,
 and bounded cleanup of 302 terminal records. The primary measurement now uses
 DedicatedDatabaseFactory; a separate disposable schema repeats both worker
 waves and payload boundaries on the original borrowed-driver profile. A sparse
-fixture with 20,000 active rows and 12 unknown attempts verifies pagination and
+fixture with 20,000 active rows and 12 unknown attempts verifies sparse and
+dense discovery (including pagination across both unresolved states), and
 records EXPLAIN (ANALYZE, BUFFERS) for the actual split discovery query and the
-previous combined predicate on the same fixture. Both payloads are replayed from
+previous combined predicate on equivalent fixtures. A separate disposable
+workload compares insert/transition time and physical index sizes with and
+without the two new partial indexes; these are measurements, not fixed
+performance assertions. Both payloads are replayed from
 an independent connection configured with the default 16 MiB write limit.
 The 64 MiB worker has a 512 MiB PHP memory limit; the other workers use 256 MiB.
 These are test-process budgets, not minimum application memory requirements.
