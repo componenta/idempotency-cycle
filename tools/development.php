@@ -12,16 +12,16 @@ if (($coreManifest['name'] ?? null) !== 'componenta/idempotency') {
     throw new RuntimeException('The checkout must contain componenta/idempotency.');
 }
 $manifest = json_decode(file_get_contents($root . '/composer.json'), true, 512, JSON_THROW_ON_ERROR);
-if (($manifest['require']['componenta/idempotency'] ?? null) !== 'dev-main') {
-    throw new RuntimeException('Review the development repository version after changing the core dependency.');
+if (!isset($manifest['require']['componenta/idempotency'])) {
+    throw new RuntimeException('The production manifest must require componenta/idempotency.');
 }
+$manifest['require']['componenta/idempotency'] = '*@dev';
 $manifest['repositories'] = [[
     'type' => 'path',
     'url' => $core,
     'options' => [
         'symlink' => false,
         'reference' => 'auto',
-        'versions' => ['componenta/idempotency' => 'dev-main'],
     ],
 ]];
 $contents = json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR) . "\n";

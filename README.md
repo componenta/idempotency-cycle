@@ -6,13 +6,15 @@ PHP 8.4+ (64-bit), PDO PostgreSQL, Cycle Database 2.24+, PostgreSQL 16+.
 
 ## Installation
 
-The core is currently consumed from its development branch. Until a stable core
-release is available, the application's root Composer configuration must allow it:
+The adapter requires [Idempotency 1.x](https://github.com/componenta/idempotency/releases/tag/v1.0.0).
+Add the core GitHub repository to your application's Composer configuration
+while the core is absent from Packagist. Once a stable adapter tag is available,
+it can be installed from the adapter's GitHub repository as well.
 
 ```sh
-composer config repositories.idempotency vcs https://github.com/componenta/idempotency.git
-composer config repositories.idempotency-cycle vcs https://github.com/componenta/idempotency-cycle.git
-composer require componenta/idempotency-cycle:dev-main componenta/idempotency:dev-main
+composer config repositories.idempotency git https://github.com/componenta/idempotency.git
+composer config repositories.idempotency-cycle git https://github.com/componenta/idempotency-cycle.git
+composer require 'componenta/idempotency-cycle:^1.0'
 ```
 
 Create a dedicated database schema in a migration, then install the tables once:
@@ -217,13 +219,13 @@ be installed). Integration tests require a disposable PostgreSQL database and pe
 randomly named schemas. Never point them at production. CI provisions a database and runs both suites. The integration suite uses real
 PostgreSQL; the unit suite exercises injected driver failures.
 
-CI checks out the same reviewed core revision in every matrix job and verifies
-its installed Composer reference before running tests. Other dependencies are
-resolved normally by Composer. Separate current and lowest-resolution jobs use
-the actual production Composer manifest and retain its resolved lock file;
-this detects incompatibilities hidden by a pinned development checkout.
-The production manifest still requires `dev-main` until a stable core release.
-Applications should commit their own lock file and use `composer install`. To test against a particular local core checkout:
+The integration and mutation jobs install the published Idempotency v1.0.0 tag
+with Composer and verify its installed revision. The compatibility jobs resolve
+the production manifest at the current and minimum dependency versions and
+retain both lock files. Applications should commit their own lock file and use
+`composer install`.
+
+To test a local core checkout, generate a separate development manifest:
 
 ```sh
 php tools/development.php ../idempotency-core
@@ -231,11 +233,11 @@ COMPOSER=composer.dev.json composer update
 COMPOSER=composer.dev.json composer check
 ```
 
-The generated root uses a path repository, leaving `composer.json` untouched.
+The generated manifest uses the version Composer detects for the local path repository.
 Keep the development manifest and lock file out of Git; they contain a checkout
 path. One existing CI matrix cell (PHP 8.4 / PostgreSQL 16) collects Xdebug
 line, branch and path coverage, HTML and Clover reports, JUnit results, and
-its resolved development lock file as an Actions artifact. The coverage cell runs the 500-step model with path instrumentation and the
+its resolved lock file as an Actions artifact. The coverage cell runs the 500-step model with path instrumentation and the
 four extended seeds separately with Xdebug disabled to avoid multiplying
 instrumentation overhead. Other cells run the complete suite without coverage. A configured report is not evidence that the suite
 passed; inspect the actual run before relying on its metrics.

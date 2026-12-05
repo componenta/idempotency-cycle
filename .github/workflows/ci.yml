@@ -5,13 +5,13 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+env:
+  IDEMPOTENCY_CORE_TAG: v1.0.0
+  IDEMPOTENCY_CORE_SHA: e612341e4fd047bbbe1291912b2239df6eaa6842
 jobs:
   integration:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: adapter
     strategy:
       fail-fast: false
       matrix:
@@ -32,20 +32,11 @@ jobs:
           --health-timeout 5s
           --health-retries 12
     env:
-      IDEMPOTENCY_CORE_SHA: e612341e4fd047bbbe1291912b2239df6eaa6842
       IDEMPOTENCY_TEST_DSN: 'pgsql:host=127.0.0.1;port=5432;dbname=idempotency_test;connect_timeout=3'
       IDEMPOTENCY_TEST_USER: idempotency_test
       IDEMPOTENCY_TEST_PASSWORD: test
     steps:
       - uses: actions/checkout@v4
-        with:
-          path: adapter
-      - uses: actions/checkout@v4
-        with:
-          repository: componenta/idempotency
-          ref: ${{ env.IDEMPOTENCY_CORE_SHA }}
-          path: idempotency-core
-          persist-credentials: false
       - uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
@@ -53,27 +44,14 @@ jobs:
           tools: composer:v2
           coverage: ${{ matrix.php == '8.4' && matrix.postgres == '16' && 'xdebug' || 'none' }}
       - run: composer validate --strict
-      - run: |
-          test "$(git -C ../idempotency-core rev-parse HEAD)" = "$IDEMPOTENCY_CORE_SHA"
-          php tools/development.php ../idempotency-core
-      - run: composer update --no-interaction --prefer-dist --no-progress
-        env:
-          COMPOSER: composer.dev.json
-      - run: |
-          php -r '
-          require "vendor/autoload.php";
-          $actual = \Composer\InstalledVersions::getReference("componenta/idempotency");
-          if ($actual !== getenv("IDEMPOTENCY_CORE_SHA")) {
-              fwrite(STDERR, "Unexpected installed core revision: " . ($actual ?? "none") . PHP_EOL);
-              exit(1);
-          }
-          echo "Verified core revision: ", $actual, PHP_EOL;
-          '
+      - name: Install published Idempotency core
+        run: |
+          composer update --with "componenta/idempotency:$IDEMPOTENCY_CORE_TAG" --no-interaction --prefer-dist --no-progress
+          composer show componenta/idempotency --format=json |
+            jq -e --arg tag "$IDEMPOTENCY_CORE_TAG" --arg sha "$IDEMPOTENCY_CORE_SHA" '.versions == [$tag] and .source.reference == $sha'
       - name: Run tests and static analysis
         if: matrix.php != '8.4' || matrix.postgres != '16'
         run: composer check
-        env:
-          COMPOSER: composer.dev.json
       - name: Collect coverage and test results
         if: matrix.php == '8.4' && matrix.postgres == '16'
         run: |
@@ -92,8 +70,6 @@ jobs:
       - name: Run static analysis
         if: matrix.php == '8.4' && matrix.postgres == '16'
         run: composer analyse
-        env:
-          COMPOSER: composer.dev.json
       - name: Verify durability after abrupt PostgreSQL restart
         if: matrix.php == '8.4' && matrix.postgres == '16'
         shell: bash
@@ -116,8 +92,8 @@ jobs:
         with:
           name: coverage-php84-postgres16
           path: |
-            adapter/build/coverage/
-            adapter/composer.dev.lock
+            build/coverage/
+            composer.lock
           if-no-files-found: warn
           retention-days: 30
 
@@ -161,7 +137,7 @@ jobs:
           else
             composer update --no-interaction --prefer-dist --no-progress
           fi
-          php -r 'require "vendor/autoload.php"; echo "Installed core: ", \Composer\InstalledVersions::getReference("componenta/idempotency"), PHP_EOL;'
+          composer show componenta/idempotency
           composer show cycle/database
       - run: composer check
       - uses: actions/upload-artifact@v4
@@ -192,29 +168,19 @@ jobs:
       IDEMPOTENCY_TEST_USER: idempotency_test
       IDEMPOTENCY_TEST_PASSWORD: test
     timeout-minutes: 20
-    defaults:
-      run:
-        working-directory: adapter
     steps:
       - uses: actions/checkout@v4
-        with:
-          path: adapter
-      - uses: actions/checkout@v4
-        with:
-          repository: componenta/idempotency
-          ref: e612341e4fd047bbbe1291912b2239df6eaa6842
-          path: idempotency-core
-          persist-credentials: false
       - uses: shivammathur/setup-php@v2
         with:
           php-version: '8.5'
           extensions: pdo_pgsql, mbstring, dom, xml, xmlwriter
           tools: composer:v2, infection:0.35.14
           coverage: pcov
-      - run: php tools/development.php ../idempotency-core
-      - run: composer update --no-interaction --prefer-dist --no-progress
-        env:
-          COMPOSER: composer.dev.json
+      - name: Install published Idempotency core
+        run: |
+          composer update --with "componenta/idempotency:$IDEMPOTENCY_CORE_TAG" --no-interaction --prefer-dist --no-progress
+          composer show componenta/idempotency --format=json |
+            jq -e --arg tag "$IDEMPOTENCY_CORE_TAG" --arg sha "$IDEMPOTENCY_CORE_SHA" '.versions == [$tag] and .source.reference == $sha'
       - name: Verify targeted unit and real database mutation coverage
         run: |
           mkdir -p build/coverage
@@ -227,7 +193,7 @@ jobs:
         with:
           name: mutation-baseline
           path: |
-            adapter/build/coverage/infection*
-            adapter/composer.dev.lock
+            build/coverage/infection*
+            composer.lock
           if-no-files-found: warn
           retention-days: 30

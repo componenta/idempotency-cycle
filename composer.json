@@ -7,7 +7,7 @@
         "php": "^8.4",
         "php-64bit": "^8.4",
         "ext-pdo_pgsql": "*",
-        "componenta/idempotency": "dev-main",
+        "componenta/idempotency": "^1.0",
         "cycle/database": "^2.24"
     },
     "require-dev": {
@@ -16,7 +16,7 @@
     },
     "repositories": [
         {
-            "type": "vcs",
+            "type": "git",
             "url": "https://github.com/componenta/idempotency.git"
         }
     ],
