@@ -7,7 +7,7 @@ permissions:
   contents: read
 env:
   IDEMPOTENCY_CORE_TAG: v1.0.0
-  IDEMPOTENCY_CORE_SHA: e612341e4fd047bbbe1291912b2239df6eaa6842
+  IDEMPOTENCY_CORE_SHA: 57a836a4f8cff8798d08df9cb9ed34f4c1654cf8
 jobs:
   integration:
     runs-on: ubuntu-latest
