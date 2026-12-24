@@ -12,7 +12,7 @@ $database = Fixture::database($schema);
 $driver = $database->getDriver(\Cycle\Database\DatabaseInterface::WRITE);
 $statement = $driver->query('SELECT pg_backend_pid()');
 try {
-    echo (int) $statement->fetchColumn(), PHP_EOL;
+    echo (int) $statement->fetchColumn(), "\n";
     fflush(STDOUT);
 } finally {
     $statement->close();
@@ -26,5 +26,5 @@ echo match (true) {
     $result instanceof Claim => 'claim',
     $result instanceof InProgress => 'in-progress',
     default => throw new \RuntimeException('Unexpected acquisition outcome.'),
-}, PHP_EOL;
+}, "\n";
 // Intentionally exit without settlement: another process must not steal ownership.

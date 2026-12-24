@@ -13,7 +13,7 @@ $database = Fixture::database($schema);
 $driver = $database->getDriver(DatabaseInterface::WRITE);
 $statement = $driver->query('SELECT pg_backend_pid()');
 try {
-    echo (int) $statement->fetchColumn(), PHP_EOL;
+    echo (int) $statement->fetchColumn(), "\n";
     fflush(STDOUT);
 } finally {
     $statement->close();
@@ -46,4 +46,4 @@ $result = match ($command['operation']) {
     },
     default => throw new InvalidArgumentException('Unsupported transition command.'),
 };
-echo json_encode($result, JSON_THROW_ON_ERROR), PHP_EOL;
+echo json_encode($result, JSON_THROW_ON_ERROR), "\n";

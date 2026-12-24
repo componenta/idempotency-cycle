@@ -171,7 +171,7 @@ final class StorageGuardTest extends TestCase
         $driver->method('execute')->willReturnCallback($real->execute(...));
         $driver->method('query')->willReturnCallback($real->query(...));
         $database = $this->createMock(DatabaseInterface::class);
-        $database->method('getDriver')->with(DatabaseInterface::WRITE)->willReturn($driver);
+        $database->expects(self::atLeastOnce())->method('getDriver')->with(DatabaseInterface::WRITE)->willReturn($driver);
         $request = Request::fromPayload('clock', 'single-advance', 'body');
         $store = new PostgresStore($database, $this->fixture->schema);
         $claim = $store->acquire($request, new Policy(60, 120));
@@ -236,7 +236,7 @@ final class StorageGuardTest extends TestCase
             return $projection;
         });
         $database = $this->createMock(DatabaseInterface::class);
-        $database->method('getDriver')->with(DatabaseInterface::WRITE)->willReturn($driver);
+        $database->expects(self::atLeastOnce())->method('getDriver')->with(DatabaseInterface::WRITE)->willReturn($driver);
         $store = new PostgresStore($database, $this->fixture->schema);
         $request = Request::fromPayload('clock', 'confirmed-fallback', 'body');
         $claim = $store->acquire($request, new Policy(60, 120));
@@ -287,7 +287,7 @@ final class StorageGuardTest extends TestCase
             return $projection;
         });
         $database = $this->createMock(DatabaseInterface::class);
-        $database->method('getDriver')->with(DatabaseInterface::WRITE)->willReturn($driver);
+        $database->expects(self::atLeastOnce())->method('getDriver')->with(DatabaseInterface::WRITE)->willReturn($driver);
         $store = new PostgresStore($database, $this->fixture->schema);
         $request = Request::fromPayload('clock', 'failed-upgrade', 'body');
         $calls = 0;
@@ -368,7 +368,7 @@ final class StorageGuardTest extends TestCase
             return $real->execute($sql, $parameters);
         });
         $database = $this->createMock(DatabaseInterface::class);
-        $database->method('getDriver')->with(DatabaseInterface::WRITE)->willReturn($driver);
+        $database->expects(self::atLeastOnce())->method('getDriver')->with(DatabaseInterface::WRITE)->willReturn($driver);
 
         // A corrupt schema must be rejected before either CREATE INDEX.
         $admin->execute("ALTER TABLE $records ENABLE ROW LEVEL SECURITY");

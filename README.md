@@ -14,7 +14,7 @@ it can be installed from the adapter's GitHub repository as well.
 ```sh
 composer config repositories.idempotency git https://github.com/componenta/idempotency.git
 composer config repositories.idempotency-cycle git https://github.com/componenta/idempotency-cycle.git
-composer require 'componenta/idempotency-cycle:^1.0'
+composer require 'componenta/idempotency-cycle:^1.0.1'
 ```
 
 Create a dedicated database schema in a migration, then install the tables once:
@@ -389,8 +389,10 @@ the adapter retains the read error as the primary cause and a separately
 sanitized close failure, including when confirmation fails after commit. Driver-only unit tests cover failed ownership
 checks, disconnect postconditions, rejection of unsafe database configuration
 and reuse after a confirmed rollback separately from the real PostgreSQL suite.
-The Unix subprocess helper uses nonblocking pipes and monotonic deadlines for
-worker responses and exit, drains diagnostics, and bounds buffered output.
+The test subprocess helper uses nonblocking pipes on Unix. On Windows it
+polls temporary output files with independent read handles. The files are
+released when the worker closes. Both use LF-delimited messages, monotonic
+deadlines for worker responses and exit, and bounded in-memory buffers.
 Database-free tests exercise real child PHP processes, including hung workers,
 partial replies, excessive output and nonzero exit codes.
 A reported network fault is accepted only after the relay exits successfully
