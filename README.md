@@ -6,7 +6,7 @@ PHP 8.4+ (64-bit), PDO PostgreSQL, Cycle Database 2.24+, PostgreSQL 16+.
 
 ## Installation
 
-The adapter requires [Idempotency 1.x](https://github.com/componenta/idempotency/releases/tag/v1.0.0).
+The adapter requires [Idempotency 1.0.1](https://github.com/componenta/idempotency/releases/tag/v1.0.1) or a compatible 1.x release.
 Add the core GitHub repository to your application's Composer configuration
 while the core is absent from Packagist. Once a stable adapter tag is available,
 it can be installed from the adapter's GitHub repository as well.
@@ -219,7 +219,7 @@ be installed). Integration tests require a disposable PostgreSQL database and pe
 randomly named schemas. Never point them at production. CI provisions a database and runs both suites. The integration suite uses real
 PostgreSQL; the unit suite exercises injected driver failures.
 
-The integration and mutation jobs install the published Idempotency v1.0.0 tag
+The integration and mutation jobs install the published Idempotency v1.0.1 tag
 with Composer and verify its installed revision. The compatibility jobs resolve
 the production manifest at the current and minimum dependency versions and
 retain both lock files. Applications should commit their own lock file and use
