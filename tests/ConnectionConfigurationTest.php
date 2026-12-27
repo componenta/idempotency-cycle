@@ -3,7 +3,7 @@ declare(strict_types=1);
 
 namespace Componenta\Idempotency\Cycle\Tests;
 
-use Componenta\Idempotency\Cycle\{ConcurrencyMode, DedicatedDatabaseFactory};
+use Componenta\Idempotency\Cycle\{ConcurrencyMode, DedicatedDatabaseFactory, PostgresStore};
 use Componenta\Idempotency\Cycle\Internal\{Connection, CursorFailure, TransactionFailure};
 use Cycle\Database\Config\Postgres\DsnConnectionConfig;
 use Cycle\Database\Config\PostgresDriverConfig;
@@ -229,6 +229,58 @@ final class ConnectionConfigurationTest extends TestCase
         } catch (\RuntimeException $error) {
             self::assertSame($fault, $error);
         }
+    }
+
+    #[DataProvider('unusablePostgresRows')]
+    public function testInvalidDriverRowIsRejectedAndTheCursorIsClosed(mixed $row, string $message): void
+    {
+        $statement = $this->createMock(StatementInterface::class);
+        $statement->expects(self::once())->method('fetch')->willReturn($row);
+        $statement->expects(self::once())->method('close');
+        $driver = $this->createStub(DriverInterface::class);
+        $driver->method('getType')->willReturn('Postgres');
+        $driver->method('isReadonly')->willReturn(false);
+        $driver->method('query')->willReturn($statement);
+
+        $this->expectException(StoreException::class);
+        $this->expectExceptionMessage($message);
+        $this->connection($driver)->one('SELECT value');
+    }
+
+    /** @return iterable<string,array{mixed,string}> */
+    public static function unusablePostgresRows(): iterable
+    {
+        yield 'object fetch mode' => [(object) ['value' => 'example'], 'Expected an associative PostgreSQL row.'];
+        yield 'positional fetch mode' => [['example'], 'Invalid PostgreSQL column name.'];
+    }
+
+    public function testStoreCannotBeSerialized(): void
+    {
+        $store = new PostgresStore(DedicatedDatabaseFactory::create('pgsql:host=127.0.0.1;port=1;dbname=unused'));
+
+        $this->expectException(\LogicException::class);
+        $this->expectExceptionMessage('Database stores must not be serialized.');
+        serialize($store);
+    }
+
+    public function testStoreCannotBeRestoredFromSerializedState(): void
+    {
+        $class = PostgresStore::class;
+        $value = sprintf('O:%d:"%s":0:{}', strlen($class), $class);
+
+        $this->expectException(\LogicException::class);
+        $this->expectExceptionMessage('Database stores must not be unserialized.');
+        unserialize($value, ['allowed_classes' => [$class]]);
+    }
+
+    public function testStoreRejectsPayloadCapacityAboveTheMaximumBeforeUsingTheDatabase(): void
+    {
+        $database = $this->createMock(DatabaseInterface::class);
+        $database->expects(self::never())->method('getDriver');
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('Payload limit must be between 0 and 64 MiB.');
+        new PostgresStore($database, maxPayloadBytes: 64 * 1024 * 1024 + 1);
     }
 
     /** @return iterable<string,array{bool,bool}> */

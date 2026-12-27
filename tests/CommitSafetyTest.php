@@ -328,9 +328,36 @@ final class CommitSafetyTest extends TestCase
         self::assertInstanceOf(Claim::class, $store->acquire($request, new Policy(60, 120)));
     }
 
+    public function testTransitionWithNoAffectedRowRollsBackAndCanBeRetried(): void
+    {
+        $request = Request::fromPayload('faults', 'missing-update', 'body');
+        $owner = $this->fixture->store();
+        $claim = $owner->acquire($request, new Policy(60, 120));
+        self::assertInstanceOf(Claim::class, $claim);
+        $table = $this->fixture->table('idempotency_records');
+        [$intercepted] = $this->interceptCommit(
+            static fn (DriverInterface $driver): bool => $driver->commitTransaction(),
+            expectCommit: false,
+            execute: static fn (DriverInterface $driver, string $sql, array $parameters): int =>
+                str_starts_with($sql, "UPDATE ONLY $table SET state = :state, deadline = :deadline")
+                    ? 0 : $driver->execute($sql, $parameters),
+        );
+
+        try {
+            $intercepted->markUnknown($claim);
+            self::fail('A transition without an updated row succeeded.');
+        } catch (StoreException $failure) {
+            self::assertSame('Expected exactly one changed record.', $failure->getMessage());
+        }
+        self::assertInstanceOf(\Componenta\Idempotency\InProgress::class, $owner->inspect($request));
+        self::assertTrue($owner->markUnknown($claim));
+        self::assertInstanceOf(\Componenta\Idempotency\Unknown::class, $owner->inspect($request));
+    }
+
     /** @param callable(DriverInterface):bool $commit
      * @param (callable(DriverInterface):bool)|null $rollback
      * @param (callable(DriverInterface,string,array<string,mixed>):StatementInterface)|null $query
+     * @param (callable(DriverInterface,string,array<string,mixed>):int)|null $execute
      * @return array{PostgresStore, DatabaseInterface, DriverInterface}
      */
     private function interceptCommit(
@@ -339,6 +366,7 @@ final class CommitSafetyTest extends TestCase
         int $maxPayloadBytes = 16777216,
         bool $expectCommit = true,
         ?callable $query = null,
+        ?callable $execute = null,
     ): array {
         $real = $this->fixture->connection()->getDriver(DatabaseInterface::WRITE);
         $driver = $this->createMock(DriverInterface::class);
@@ -356,7 +384,9 @@ final class CommitSafetyTest extends TestCase
         $driver->method('query')->willReturnCallback($query === null
             ? $real->query(...)
             : static fn (string $sql, array $parameters = []): StatementInterface => $query($real, $sql, $parameters));
-        $driver->method('execute')->willReturnCallback($real->execute(...));
+        $driver->method('execute')->willReturnCallback($execute === null
+            ? $real->execute(...)
+            : static fn (string $sql, array $parameters = []): int => $execute($real, $sql, $parameters));
         $driver->expects($expectCommit ? self::once() : self::never())->method('commitTransaction')
             ->willReturnCallback(static fn (): bool => $commit($real));
         $database = $this->createMock(DatabaseInterface::class);
